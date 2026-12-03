@@ -1,0 +1,15 @@
+You are currently using your subscription to power your Claude Code usage
+
+Current week (all models): 39% used · resets Nov 23 at 12:59am (Asia/Saigon)
+Current week (Fable): 19% used · resets Nov 23 at 12:59am (Asia/Saigon)
+
+What's contributing to your usage?
+Approximate · sessions on this machine only · shares overlap
+
+Last 24h · 21 requests · 2 sessions
+  26%  Read /private/tmp/spike-cc-work/facts.txt in parts · up to 16k tokens
+
+Last 7d · 709 requests · 3 sessions
+  99%  Review sessions active over many hours · whole sessions with requests in 8 or more separate hours
+  81%  Start fresh when you switch tasks · run /clear
+  17%  See what fills your context · run /context

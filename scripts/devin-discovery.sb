@@ -1,0 +1,8 @@
+(version 1)
+(allow default)
+; Devin scans these workspace sources even with an explicit user config. The
+; approved snapshot lives under XDG_CONFIG_HOME/devin; repository AGENTS.md stays visible.
+(deny file-read-data
+    (regex #"/[.]agents/skills$")
+    (regex #"/[.]devin/(skills|plugins|agents)(/|$)")
+    (regex #"/[.]devin/(hooks[.]v1|config([.]local)?|mcp_config([.]local)?)[.]json$"))

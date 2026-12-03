@@ -1,0 +1,250 @@
+# Alliance Work
+
+Lean, AFK-safe isolated agent rooms on native Paseo, with separate Codex, Claude Code, Pi and
+optional macOS Devin homes for **HQ**, **Supervisor**, **Lead**, **Peer** and **Lens**. Roles
+assign responsibility and authority rather than capability ceilings; agents retain their native
+reasoning and tools. Start an HQ in a project repo, or in `~/alliance-workspace` (created by the
+installer) to coordinate across repositories: HQ calls a Peer or Lens directly for one bounded
+task, or opens a Lead (and an optional Supervisor) in the target repo so Lead delegates Peers in
+isolated git worktrees.
+
+[Hướng dẫn sử dụng tiếng Việt](docs/quickstart.vi.md) · [Installation, auth and operations](docs/operations.md) · [Video demo](https://github.com/haohao3k/alliance-work/releases/download/v0.1.3/alliance-work-demo.mp4)
+
+## Editions
+
+This is the public edition in `haohao3k/alliance-work`. Release downloads and updates target this
+public repository exclusively.
+
+## Install
+
+Requires macOS or Linux, Node 24+, npm, Codex 0.160.0+ (0.167.0+ recommended) and Claude Code
+2.1.289+. Paseo CLI/client/plugin **0.16.2** and Pi **1.5.0** are pinned and installed locally with
+the package. This release requires a qualified **0.16.2** daemon; see the
+[upgrade procedure](docs/operations.md#paseo-0162-upgrade). Release downloads use the public
+repository through the GitHub CLI (`gh`).
+
+From this checkout:
+
+```sh
+./install.sh --codex-auth-from "$HOME/.codex"
+```
+
+From a published GitHub release, without a checkout:
+
+```sh
+gh release download --repo haohao3k/alliance-work --pattern install.sh --dir /tmp/alliance-installer --clobber
+sh /tmp/alliance-installer/install.sh --codex-auth-from "$HOME/.codex"
+```
+
+The release installer verifies `checksums.txt`, installs locked dependencies, checks the candidate
+and registers `~/.local/bin/alliance-work` (add `~/.local/bin` to your `PATH`). Installation enables
+the trusted Alliance plugin on its own dedicated Paseo instance (default **http://127.0.0.1:6771**;
+existing installations keep their port) without altering any daily Paseo installation.
+
+For direct Devin CLI sessions on macOS, see [Devin ACP setup](docs/operations.md#devin-acp-on-macos).
+
+### Live monitor
+
+Open a project in Paseo and start an **Alliance** profile. A missing room is created automatically;
+an existing room is reused, including an unambiguous matching Git worktree. Give the agent its
+assignment in the native chat.
+
+**Alliance Work** in the Paseo sidebar provides the lean live monitor with two views: **Rooms**
+(filter by `all`, `working`, `attention`, `idle`, search, **Add project**, **Show archived**, open
+obligations, active heartbeats, and one-click session jump) and **Accounts & Pools**. The sidebar
+workspace badge highlights members needing Human decisions, degraded Supervisors, or stalls, and
+the room HQ timeline receives deduplicated zero-prompt alert cards without starting an LLM turn.
+
+### Better Paseo alongside Alliance
+
+[Better Paseo](https://github.com/RoundRedDot/better-paseo) can enhance the native chat and add its
+**Tasks** board on the same native Paseo home (`paseoHome` in `~/.alliance-work/installation.json`):
+
+```sh
+paseo plugin install roundreddot/better-paseo --home /absolute/path/to/paseo-home
+```
+
+No daemon restart is needed. **Tasks** reflects native agent activity; Alliance owns roles,
+obligations and evidence-bound acceptance. A completed turn or a Done card never accepts a product
+milestone.
+
+## Authenticate once for all Codex roles
+
+```sh
+alliance-work auth codex --from "$HOME/.codex"
+alliance-work auth status
+alliance-work doctor
+alliance-work status                # workSafety, owners, handback phases, decisions, alerts, heartbeats
+```
+
+Shared auth covers **HQ, Supervisor, Lead, Peer and Lens**. Alliance reads the source Codex access
+token and supplies it to each native app-server in memory (`ephemeral` store). It copies no refresh
+token, creates no auth symlink and imports no daily skills, plugins, MCP configuration or
+instructions. The original Codex owns token renewal; if a token expires, refresh or run `codex login`
+there and resume. See [authentication](docs/operations.md#authentication) for standalone Codex,
+Claude, Pi and Devin logins.
+
+Multi-account pools, bindings and quota live in **Alliance Work → Accounts & Pools** on each Paseo
+host. Changing accounts, pools or bindings requires an operator passphrase set on the host terminal
+with `alliance-work accounts set-passphrase`. Claude account switching preserves conversations and
+waits for active turns and background tasks. See [Accounts and pools](docs/operations.md#accounts-and-pools)
+and [Claude accounts and quota](docs/operations.md#claude-accounts-and-quota).
+
+## Maintain
+
+```sh
+alliance-work setup                 # installed profile/runtime status
+alliance-work setup --refresh       # regenerate managed assets and hot reload when idle
+alliance-work update --check        # inspect latest public GitHub release without changing files
+alliance-work update                # stage, verify and activate a release when idle
+alliance-work update --wait-idle 60 --hold   # stage now, pause watcher, wait for idle, then activate
+alliance-work deploy --host host-alpha --host host-beta --remember   # push release over SSH
+alliance-work fleet status          # read-only version, disk, plugin and member summary across hosts
+alliance-work rollback              # reactivate the previous recorded installation
+alliance-work doctor
+```
+
+Updates target `haohao3k/alliance-work` exclusively, preserve credentials, sessions, rooms
+and native listener/relay/WebUI settings, refuse unowned paths or modified managed files, never
+restart a running daemon and restore managed files if activation fails. See
+[Updates and recovery](docs/operations.md#updates-and-recovery).
+
+## Homes and isolation
+
+| Path | Contents |
+| --- | --- |
+| `~/.alliance-work` | Installation record, profile manifest, `rooms.sqlite`, room artifacts, releases and backups |
+| `~/.codex-alliance-work/<role>` | Independent Codex configuration and sessions |
+| `~/.claude-alliance-work/<role>` | Independent Claude configuration and credentials |
+| `~/.pi-alliance-work/<role>` | Independent Pi configuration and credentials |
+| `~/.devin-alliance-work/<role>` | Optional macOS Devin ACP configuration and credentials |
+| `~/.agy-alliance-work/<role>` | Independent AGY (Antigravity) native ACP configuration and sessions (when `agy` is installed) |
+| `~/.paseo-alliance-work` | Dedicated native Paseo instance |
+| `~/.local/bin/alliance-work` | Managed CLI launcher |
+
+Private `HOME`/`XDG` directories prevent automatic discovery of daily `~/.agents/skills` and other
+user configuration (home isolation is a loading boundary, not an OS filesystem sandbox). Codex
+disables `apps`, `goals`, `plugins`, `remote_plugin` and `tool_suggest`; Claude enforces strict MCP
+and disables cloud/bundled skills, plugins and dynamic Workflows; Pi loads only explicit bundled
+skills, native Paseo extensions and approved
+[provider packages](docs/operations.md#pi-runtime-and-provider-packages).
+
+## Rooms, coordination and acceptance
+
+Paseo owns agents, workspaces, native MCP, `notifyOnFinish` and conversations. Alliance adds
+three-layer SLP role prompts, deterministic AFK-safe supervision, durable obligations and
+candidate-bound acceptance with no extra coordination MCP server or second message transport:
+
+- **Three-layer SLP prompts & zero context leakage:** `shared/slp.mjs` compiles role instructions
+  with strict per-role word budgets (`hq`/`lead` ≤ 2200, `supervisor` ≤ 1950, `peer` ≤ 1200,
+  `lens` ≤ 1000). All roles share [engineering laws](room/policies/engineering-laws.md);
+  [owner duties](room/policies/owner-duties.md) (8 planning/execution anti-patterns, anti-bias
+  framing without authority quotes or model names, and 2-axis correctness + architecture verification
+  with separate measured user benefit) load only for `hq`, `lead` and `supervisor` and never leak
+  into `peer` or `lens`. See [Roles, SLP prompts and creation gates](docs/operations.md#roles-slp-prompts-and-creation-gates).
+- **Worktrees, not file fences:** split Peer lanes by domain and outcome—never by file restrictions.
+  One Peer may share Lead's checkout; give concurrent writable Peers isolated git worktrees via
+  Paseo `create_workspace` (`isolation: "worktree"`), let each Peer touch every layer its domain
+  needs, and let Lead resolve merge conflicts at integration. Creation gates block two concurrent
+  writable `lead`/`peer` sessions in the same checkout.
+- **Safe Workflow Maintainer Supervisor:** the optional **Supervisor** carries **0% product business
+  logic**, creates zero agents and never decides acceptance. It acts on Watcher/Observer anomalies
+  and runs post-sprint audits (including green sprints) with `alliance-friction` (`keep / simplify /
+  remove` retrospective pruning), records durable lessons in `<repo>/.alliance/lessons.md` and
+  `<home>/lessons.md`, and prepares reversible workflow/skill/prompt PRs in an isolated
+  branch/worktree for Human or HQ review.
+- **AFK-safe coordination CLI:** replace runaway continuation and polling loops with native
+  `notifyOnFinish` plus three lean primitives:
+  - `alliance-work tell <id> (--file <path> | <message...>) [--interrupt]` — non-interrupting by
+    default (`steer`); `--interrupt` only for urgent harm or infinite loops; refuses bare `-`.
+  - `alliance-work handback --phase active|review|blocked|waiting|archived --reason TEXT` — explicit
+    lightweight handback state with zero auto-continuation.
+  - `alliance-work heartbeat --every >=5 [--hours 2] [--max-ticks 4] | off | status` — opt-in for
+    `hq`/`lead` only; auto-stops at zero tokens whenever no active unblocked working children remain
+    or the owner is waiting on the Human.
+  See [Telling, handback and AFK-proof heartbeat](docs/operations.md#telling-handback-and-afk-proof-heartbeat).
+- **Deterministic Watcher & Observer:** a single 60-second sweep auto-denies unattended non-HQ
+  approvals after 5 minutes, flags 45-minute turn stalls once, bounds 10-minute quiescent deadlock
+  reminders to 3 attempts before escalating to `needsHuman` with **0 further prompts**, monitors
+  Supervisor health, appends zero-prompt HQ alert cards, and flushes deduplicated idle-only
+  Supervisor digests. See [Deterministic watcher, observer and alerts](docs/operations.md#deterministic-watcher-observer-and-alerts).
+- **Three-layer live model routing & native AGY ACP:** owners choose any model and effort from the
+  target role's live catalog (AGY runs native `agy acp` with Gemini-only enforcement and effort in
+  the model ID). Capability-tier fallback chains live in `routing.json` (seeded once, never
+  overwritten on update, editable in **Alliance Work → Model routing**). HQ and Lead receive a
+  live-filtered, quota-aware routing table; inspect and audit with `alliance-work models show`,
+  `alliance-work models doctor` and `alliance-work route resolve --tier TIER`. See
+  [model and effort choice](docs/operations.md#model-and-effort-choice) and
+  [AGY setup](docs/operations.md#agy-antigravity).
+- **Evidence-bound decisions & durable obligations:** owners verify candidates and close lanes
+  explicitly—a completed turn never accepts work, and no member may self-accept.
+
+```sh
+alliance-work verify --scenario persistence --kind runtime --target local-test --input .env.local -- npm run test:e2e
+alliance-work accept --agent CANDIDATE_OWNER_ID --report /absolute/report.json --dry-run
+alliance-work accept --agent CANDIDATE_OWNER_ID --report /absolute/report.json
+alliance-work reject --agent CANDIDATE_OWNER_ID --reason "Missing error path" --rework "Handle 409 responses"
+alliance-work close --agent ID[,ID...] --reason "Superseded by newer lane"
+```
+
+`verify` defaults to `--kind test` and binds checkout, Git `HEAD`/`--base`, tracked/untracked
+files, `--input`, `--artifact` and `--unverified` outside the candidate tree. `accept` resolves
+same-repo Git worktrees automatically, supports `--product JOURNEY.json` (required for Lead/HQ
+unless Human decides), `--integration PLAN.json`, `--analysis-root` and `--dry-run`. Persist
+cross-session future work in the CAS [durable obligation ledger](docs/operations.md#durable-obligations)
+and transfer supervisory responsibility with `alliance-work members owner`
+([responsibility and ownership](docs/operations.md#responsibility-and-ownership)). See
+[closing work by decision](docs/operations.md#closing-work-by-decision) and
+[workflow details](docs/quickstart.vi.md).
+
+Owners choose any model and effort in the target role's live catalog. When effort is omitted,
+**HQ**, **Lead** and **Lens** default to `high` when offered; lowering HQ or Lead below `high`
+raises an effort warning. Edit `<alliance-home>/model-routing.md` and inspect with
+`alliance-work models show` ([model and effort choice](docs/operations.md#model-and-effort-choice)).
+
+### Project skills, scoped MCP and naming
+
+- **Project skills:** register project-owned `.agents/skills/<name>` directories (and optional
+  `disabledBundled` overrides) in `.alliance/skills.json`. Fresh Codex, Claude and Pi sessions load
+  only the selected catalog while keeping daily profiles excluded. See
+  [managing project skills](docs/operations.md#managing-project-skills).
+- **Scoped MCP:** edit `<alliance-home>/scoped-mcp.json` to attach stdio MCP servers per canonical
+  project root, harness list and optional exact-name `allow`/`deny` tool filter. See
+  [project MCP settings](docs/operations.md#project-mcp-settings).
+- **Session and workspace names:** owners pass `[role] [project] short purpose` on `create_agent`
+  (e.g. `[peer] [ExampleApp] Review permissions`). Agents never rename themselves or workspaces
+  (`update_agent` and `rename_workspace` are excluded); Human-chosen titles stay preserved.
+
+## Development
+
+Install Gitleaks and TruffleHog before pushing (macOS: `brew install gitleaks trufflehog`).
+`npm ci` installs the tracked `.githooks/pre-push` hook via `prepare`; existing checkouts can run
+`npm run hooks:install`. Other operating systems should use the official
+[Gitleaks](https://github.com/gitleaks/gitleaks#installing) and
+[TruffleHog](https://github.com/trufflesecurity/trufflehog#installation) distributions. Validated
+locally with Gitleaks 8.30.1 and TruffleHog 3.99.8.
+
+Every push scans the full reachable history of **each outgoing commit**, including branches other
+than `HEAD` and annotated tags. Both scanners must pass; missing tools, timeouts, scan errors and
+unapproved findings block the push. Run `npm run secrets:scan` to audit `HEAD`. TruffleHog runs
+offline (`--no-verification`) and blocks unverified findings too. Raw output stays in a private
+temp directory removed on exit; `.git/alliance-secret-scan.json` stores counts and locations only,
+never secret values. Two narrowly reviewed synthetic fixtures live in `.gitleaks.toml` and
+`scripts/secret-scan-allowlist.json`. Do not use `--no-verify` or override `core.hooksPath`. To
+test against an isolated synthetic non-live fixture:
+`ALLIANCE_SECRET_SCAN_TESTS=1 node --import tsx --test tests/secret-scan.test.ts`.
+
+```sh
+npm ci
+npm run check
+npm run test:native
+npm run test:maintenance
+```
+
+Default tests do not call models. Native tests inspect actual Codex/Claude/Pi (and optional macOS
+Devin) discovery and require those binaries. Maintenance tests exercise source switching and
+failed-candidate recovery on disposable native Paseo instances (never run `./install.sh` or `setup`
+for source checks). Real-model delegation/handback checks require usable credentials and are
+verified separately. `room/skills.json` assigns all five bundled skills in `room/skills/` to their
+roles. Contributor and release rules live in [AGENTS.md](AGENTS.md) and
+[Releasing](docs/operations.md#releasing).

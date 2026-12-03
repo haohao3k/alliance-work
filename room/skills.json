@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "skills": {
+    "alliance-test-audit": ["lead", "peer", "lens"],
+    "alliance-blast-radius": ["lead", "peer", "lens"],
+    "alliance-write-brief": ["hq", "lead"],
+    "alliance-lens": ["hq", "lead"],
+    "alliance-friction": ["hq", "supervisor"]
+  }
+}

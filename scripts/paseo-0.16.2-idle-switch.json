@@ -1,0 +1,72 @@
+{
+  "version": "0.16.2",
+  "files": [
+    {
+      "path": "@getpaseo/server/dist/server/server/agent/agent-manager.js",
+      "beforeSha256": "984f333e02812886ad3e0b297999f634164846562c87560ccac1535911beb0a8",
+      "afterSha256": "879c3c84284fb14377f94f1b3eb7ea9969f3a1a3261c7659f4714f41354aa2a7",
+      "changes": [
+        [
+          "    getRuntimeCleanupCandidates() {",
+          "/** Runs inside the native lifecycle owner. No prompts, archive, cancellation or SQL writes. */\nasync retireIdleRuntime(agentId, expectedUpdatedAt) {\n  const live = this.getAgent(agentId);\n  if (!live || live.updatedAt.toISOString() !== expectedUpdatedAt) return false;\n  const runtimes = this.getRuntimeCleanupCandidates();\n  const root = runtimes.find((item) => item.agentId === agentId);\n  if (!root?.sessionId || !root.provider.startsWith(\"alliance-claude-\")) return false;\n  const family = new Map([[root.agentId, root]]);\n  for (const parent of family.values())\n    for (const child of runtimes)\n      if (child.parentAgentId === parent.agentId) family.set(child.agentId, child);\n  const eligible = () => {\n    const current = this.getRuntimeCleanupCandidates();\n    return (\n      [...family.values()].every((item) => item.isEligible()) &&\n      current\n        .filter((item) => family.has(item.agentId))\n        .every((item) => family.get(item.agentId).identity === item.identity) &&\n      !current.some(\n        (item) => item.parentAgentId && family.has(item.parentAgentId) && !family.has(item.agentId),\n      )\n    );\n  };\n  if (!eligible()) return false;\n  for (const item of family.values()) {\n    // Unknown provider background ownership is a veto, never a permission to stop.\n    if (!item.canStopRuntime) return false;\n    let timer;\n    try {\n      const allowed = await Promise.race([\n        item.canStopRuntime(),\n        new Promise((resolve) => {\n          timer = setTimeout(() => resolve(false), 10000);\n        }),\n      ]);\n      if (allowed !== true || !eligible()) return false;\n    } finally {\n      clearTimeout(timer);\n    }\n  }\n  // Native closeIfEligible blocks prompt admission, acquires the lifecycle lane, drains events,\n  // revalidates captured runtime identities and preserves the native persistence handle/history.\n  return root.closeIfEligible(eligible);\n}\n\n    getRuntimeCleanupCandidates() {"
+        ]
+      ]
+    },
+    {
+      "path": "@getpaseo/server/dist/server/server/session.js",
+      "beforeSha256": "3e3689dac2ee99a0d9bbf9e2333930a5e5655180b455eb305d01fe06d8c729c3",
+      "afterSha256": "84b6966b1a275dbe4059a75b77be04c5b25308861afd3677ff9c32031df14e97",
+      "changes": [
+        [
+          "        const { agentId, requestId } = msg;\n        this.sessionLogger.info({ agentId }, `Refreshing agent ${agentId} from persistence`);",
+          "        const { agentId, requestId } = msg;\n        if (msg.idleOnly === true) {\n            let runtimeRetired = false;\n            try {\n                runtimeRetired = await this.agentManager.retireIdleRuntime(agentId, msg.expectedUpdatedAt);\n            } catch { /* Keep custody and retry; do not fall through to destructive refresh. */ }\n            this.emit({ type: \"status\", payload: {\n                status: \"agent_refreshed\", agentId, requestId, timelineSize: 0, runtimeRetired,\n            }});\n            return;\n        }\n        this.sessionLogger.info({ agentId }, `Refreshing agent ${agentId} from persistence`);"
+        ]
+      ]
+    },
+    {
+      "path": "@getpaseo/protocol/dist/messages.js",
+      "beforeSha256": "8d63899ec6214f0514735fd01f89e49572f08eb78e08bfd4ffb335ded352a6aa",
+      "afterSha256": "ea5fa225d0ad266e75ad58841bc71c49542d024753ea26c5a88e6b98f1cb1710",
+      "changes": [
+        [
+          "    type: z.literal(\"refresh_agent_request\"),",
+          "    type: z.literal(\"refresh_agent_request\"),\n    idleOnly: z.literal(true).optional(),\n    expectedUpdatedAt: z.string().optional(),"
+        ],
+        [
+          "    status: z.literal(\"agent_refreshed\"),",
+          "    status: z.literal(\"agent_refreshed\"),\n    runtimeRetired: z.boolean().optional(),"
+        ],
+        [
+          "        idleRuntimeCleanupSetting: z.boolean().optional(),",
+          "        idleRuntimeCleanupSetting: z.boolean().optional(),\n        idleAccountSwitch: z.boolean().optional(),"
+        ]
+      ]
+    },
+    {
+      "path": "@getpaseo/server/dist/server/server/websocket-server.js",
+      "beforeSha256": "c63c4a0759357b68f2bbc29b8f554eca8b5c73e92b52cbdaffc5d79559f42e61",
+      "afterSha256": "4b8ea8e4b98f5a52d327b1ebab74933b3e1400186d7af8cd66d3280d683a783b",
+      "changes": [
+        [
+          "                idleRuntimeCleanupSetting: true,",
+          "                idleRuntimeCleanupSetting: true,\n                idleAccountSwitch: true,"
+        ]
+      ]
+    },
+    {
+      "path": "@getpaseo/client/dist/daemon-client.js",
+      "beforeSha256": "0a2dc9b79880586c31d09500a1bd5537879a6b43539198c5caa322739fa149cb",
+      "afterSha256": "4e5dce9fb2836569ad25ce87d41768a06e9c32f0d36ef4e67f42385897e324f1",
+      "changes": [
+        [
+          "    async refreshAgent(agentId, requestId) {",
+          "    async retireIdleAgentRuntime(agentId, expectedUpdatedAt) {\n        if (this.getLastServerInfoMessage()?.features?.idleAccountSwitch !== true)\n            throw new Error(\"Daemon needs idle-account-switch support; no reload was attempted\");\n        return this.refreshAgent(agentId, undefined, { idleOnly: true, expectedUpdatedAt });\n    }\n    async refreshAgent(agentId, requestId, idleOptions = {}) {"
+        ],
+        [
+          "            type: \"refresh_agent_request\",",
+          "            type: \"refresh_agent_request\",\n            ...idleOptions,"
+        ]
+      ]
+    }
+  ]
+}

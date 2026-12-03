@@ -1,0 +1,4 @@
+title = "Alliance Work secret scanning"
+
+[extend]
+useDefault = true

@@ -10,7 +10,7 @@ const required = {
   ],
   "context-300k": ["scripts/context-policy.mjs", "scripts/pi-context-limit.mjs"],
   "slp-prompts": ["shared/slp.mjs", "room/policies/owner-duties.md", "room/roles/supervisor.md"],
-  "deterministic-watcher": ["server/watcher.ts", "server/observer.ts", "server/heartbeat.ts"],
+  "deterministic-watcher": ["server/watcher.ts", "server/observer.ts", "server/activity-monitor.ts"],
   "durable-obligations": [
     "server/obligations.ts",
     "shared/obligations.ts",

@@ -335,9 +335,6 @@ export function Rooms(props: Props) {
             </Text>
           )}
           <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
-            Active heartbeats: {board.heartbeats.length}
-          </Text>
-          <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
             Open obligations: {board.openObligations.length}
           </Text>
         </View>
@@ -350,7 +347,7 @@ export function Rooms(props: Props) {
             {data.error instanceof Error ? data.error.message : String(data.error)}
           </Text>
         )}
-        {groups.map(({ room, members, obligations, heartbeats, attention }) => {
+        {groups.map(({ room, members, obligations, attention }) => {
           const isOpen = projectIsExpanded(Boolean(expanded[room.id]), {
             focused: groups.length === 1,
             filter,
@@ -382,7 +379,6 @@ export function Rooms(props: Props) {
                 </View>
                 <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>
                   {members.length} members{attention ? ` · ${attention} attention` : ""}
-                  {heartbeats.length ? ` · ${heartbeats.length} hb` : ""}
                   {obligations.length ? ` · ${obligations.length} obs` : ""}
                 </Text>
               </Pressable>
@@ -393,7 +389,7 @@ export function Rooms(props: Props) {
                     const state = activityState(member);
                     const flagged = needsAttention(member);
                     const actorLabel = memberDecisionActorLabel(member);
-                    const hb = heartbeats.find((entry) => entry.agentId === member.id);
+                    const live = member.liveActivity;
                     return (
                       <Pressable
                         key={member.id}
@@ -425,7 +421,9 @@ export function Rooms(props: Props) {
                           Owner: {member.ownerLabel} · Model: {member.model ?? "—"} · Phase:{" "}
                           {member.handbackPhase ?? "active"} · Decision: {acceptanceLabel(member)}
                           {actorLabel ? ` (${actorLabel})` : ""}
-                          {hb ? ` · Heartbeat ${hb.ticksSent}/${hb.maxTicks}` : ""}
+                          {live
+                            ? ` · ${live.toolCalls} tools${live.lastTool ? ` (${live.lastTool})` : ""}${live.failedToolCalls ? ` · ${live.failedToolCalls} err` : ""}`
+                            : ""}
                         </Text>
                         {member.updatedAt && (
                           <Text style={{ color: c.foregroundMuted, fontSize: 11 }}>
@@ -440,6 +438,11 @@ export function Rooms(props: Props) {
                         {member.stall && (
                           <Text style={{ color: c.statusDanger, fontSize: 11 }}>
                             Stall: {member.stall.detail}
+                          </Text>
+                        )}
+                        {live?.anomaly && (
+                          <Text style={{ color: c.statusDanger, fontSize: 11 }}>
+                            Activity ({live.anomaly}): {live.anomalyDetail ?? live.anomaly}
                           </Text>
                         )}
                         {member.supervisorHealth && (

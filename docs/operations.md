@@ -364,8 +364,7 @@ Hosts can run mixed versions during rollouts. Releases compare `STORE_LEVEL` in
   work while writes fail, the watcher halts sweeps and reports the message in `watcherHealth.error`,
   and `doctor` fails its `store` check. With `read_level` raised (or non-numeric), the store refuses
   to open at all. Every write rechecks the marker inside its transaction lock.
-- **Additive vs breaking changes:** additive tables/fields (such as `heartbeats` and
-  `observer_digests`) do not raise `store_compat`, so rolling back leaves existing `rooms`,
+- **Additive vs breaking changes:** additive tables/fields (such as `observer_digests`) do not raise `store_compat`, so rolling back leaves existing `rooms`,
   `members`, `obligations` and `evidence` readable. A future release that raises the marker must
   ship the down-conversion in its own `rollback` before lowering/dropping `store_compat`.
 - **Last resort:** if an invalid marker strands a store whose release is gone, stop the plugin, back
@@ -394,18 +393,16 @@ activate them.
 
 ## Coordination, handback and AFK-safe supervision
 
-Alliance v0.3 removes multi-layer background continuation/polling schedulers in favor of native
-Paseo `notifyOnFinish`, three explicit coordination primitives, and one deterministic 60-second
-watcher sweep that never burns tokens while you are AFK.
+Alliance eliminates multi-layer continuation and timer-polling loops in favor of native Paseo
+`notifyOnFinish`, two explicit coordination primitives (`tell` and `handback`), real-time
+Paseo-native `timeline.subscribe` tracking (0 LLM tokens), and one deterministic 60-second watcher
+sweep that never burns tokens while you are AFK.
 
-### Telling, handback and AFK-proof heartbeat
+### Telling, handback and zero-token monitoring
 
 ```sh
 alliance-work tell <agent-id> (--file <path> | <message...>) [--interrupt]
 alliance-work handback [--agent ID] --phase active|review|blocked|waiting|archived --reason TEXT
-alliance-work heartbeat --every 15 [--hours 2] [--max-ticks 4] [--agent ID]
-alliance-work heartbeat status
-alliance-work heartbeat off [--agent ID]
 ```
 
 - **`tell`:** sends a prompt to a live Alliance member. Defaults to non-interrupting `steer`
@@ -415,31 +412,32 @@ alliance-work heartbeat off [--agent ID]
   members. Automatically appends any pending compaction regrounding or effort-floor notice once.
 - **`handback`:** records lightweight member phase (`active`, `review`, `blocked`, `waiting`,
   `archived`) and reason without spawning auto-continuation loops. Authorized for the member itself,
-  its responsible owner chain, same-room HQ, or the Human. Setting `waiting`, `blocked` or `archived`
-  immediately stops any active heartbeat for that member; setting `active` clears prior
+  its responsible owner chain, same-room HQ, or the Human. Setting `active` clears prior
   `humanEscalation` and deadlock reminder counters.
-- **`heartbeat` (opt-in, AFK-proof):** available only to `hq` and `lead` owners to inspect long or
-  risky active child slices via `get_agent_activity`. Hard bounds: `--every` ≥ `5` minutes (max
-  `240`), `--hours` defaults to `2` (`0.25–8`), `--max-ticks` defaults to `4` (`1–12`). Auto-deletes
-  immediately with **0 tokens** whenever:
-  - zero active, unblocked working descendants remain (descendants waiting on permissions or
-    `humanEscalation` do not count as active),
-  - the owner is archived, pending permission, sign-in/quota held, escalated to `needsHuman`, or in
-    `waiting`/`blocked`/`archived` handback phase, or
-  - `until` expires or `maxTicks` is reached (deleted immediately upon sending the final tick).
-  Ticks never stack while the owner is already running a turn.
+- **Zero-token Paseo-native tracking (replaces timer heartbeats):** `server/activity-monitor.ts`
+  attaches native `paseo.agents.ref(id).timeline.subscribe` streams only while `lead`, `peer` or
+  `lens` members are actively running, exposing `members[].liveActivity` (tool calls, failures, last
+  tool/file, silence duration) at **0 LLM tokens**. Concrete anomalies (`silent-hang` ≥ 15m without
+  stream events, `tool-loop` ≥ 4 consecutive or 3 repeated tool failures, `scope-drift` edits outside
+  assigned workspace/artifacts/tmp) immediately append a zero-prompt HQ alert card (`timeline.append`)
+  and queue an idle-only Supervisor digest. Work milestones (`drift_check`: ≥ 12 edited files or ≥ 30
+  tool calls in a turn, or turn completion with ≥ 6 edited files) route only to an active room
+  **Supervisor** to audit semantic drift against the brief and fold durable lessons back into
+  `.alliance/lessons.md` or workflow PRs (0 tokens when no Supervisor is present; HQ is never woken on
+  a timer).
 
-**Removed legacy commands:** `autonomy` (10x auto-continuation), `wakeups`, `wait`, `jobs`,
+**Removed legacy commands:** `autonomy`, `heartbeat`, `wakeups`, `wait`, `jobs`,
 `maintenance run/hold/resume`, `usage`, `metrics`, `members keep` and the remote GitHub
-skill-importer UI were removed in lean v0.3; invoking a removed CLI command prints its direct
-replacement (`handback`, `tell`, `heartbeat`, `status`, `update --wait-idle`, or Paseo's native
-usage/notifyOnFinish). Existing `rooms.sqlite` tables (`rooms`, `members`, `obligations`) remain
-compatible.
+skill-importer UI were removed; invoking a removed CLI command prints its direct replacement
+(`handback`, `tell`, `status`, `update --wait-idle`, or Paseo's native usage/notifyOnFinish and
+zero-token timeline monitoring). Existing `rooms.sqlite` tables (`rooms`, `members`, `obligations`)
+remain compatible.
 
 ### Deterministic watcher, observer and alerts
 
 `AllianceRuntime.startWatcher()` runs one deterministic sweep every **60 seconds** (`server/watcher.ts`,
-`server/observer.ts`, `server/heartbeat.ts`), with health reported in `status` under `watcherHealth`:
+`server/observer.ts`, `server/activity-monitor.ts`), with health reported in `status` under
+`watcherHealth`:
 
 - **5-minute approval auto-deny:** tracks pending permissions from Paseo's `agent.permission.before`
   hook (and sweep). For every non-HQ Alliance member (HQ interacts directly with the Human), any
@@ -510,7 +508,7 @@ Rules enforced by `server/authority.ts` and `server/runtime.ts`:
   `pending-permission`, `open-obligations:N`, `sign-in`, `quota-limit`, `handback-blocked`,
   `handback-waiting`, `open`), `needsHuman`, and `lifecycleSummary`. Once accepted or closed with
   zero blockers (`archivable`), the owner merges work, removes clean worktrees and archives the
-  session natively via Paseo `archive_agent` (which clears transient alerts and stops heartbeats).
+  session natively via Paseo `archive_agent` (which clears transient alerts and detaches native activity tracking).
 - **Decision attribution:** labels distinguish **AI · role · harness · runtime model** (captured
   from live native runtime at decision time, or **unknown model** when unavailable—never guessed
   from requested config) from **Human**.
@@ -806,7 +804,9 @@ and refuses files modified mid-read. Status batches native agent reads at concur
 ## Releasing
 
 Publish releases to `haohao3k/alliance-work` after running the local verification and secret-scan
-gates. Bump `package.json` and `package-lock.json` together, commit clean changes, then run:
+gates.
+
+Bump `package.json` and `package-lock.json` together, commit clean changes, then run:
 
 ```sh
 npm run check
@@ -823,5 +823,5 @@ harness, disposable Paseo maintenance and real-model handback checks remain loca
 immutable. To dispatch manually:
 
 ```sh
-gh workflow run release.yml --repo haohao3k/alliance-work --ref main -f tag=v0.3.0
+gh workflow run release.yml --repo haohao3k/alliance-work --ref main -f tag=v0.3.1
 ```

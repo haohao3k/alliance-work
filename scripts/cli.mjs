@@ -88,9 +88,6 @@ const repeated = { "--input": [], "--artifact": [], "--unverified": [], "--host"
 const values = new Set([
   "--rework",
   "--phase",
-  "--every",
-  "--hours",
-  "--max-ticks",
   "--integration",
   "--home",
   "--owner",
@@ -152,7 +149,6 @@ Coordination:
   alliance-work room name --kind KIND "the work in a few words"
   alliance-work tell <agent-id> (--file <path> | <message...>) [--interrupt]
   alliance-work handback [--agent ID] --phase active|review|blocked|waiting|archived --reason TEXT
-  alliance-work heartbeat (--every <min>=5 [--hours <0.25-8>] [--max-ticks <1-12>] | off | status) [--agent ID]
   alliance-work verify --scenario NAME [--kind test|runtime|analysis] [--base BASE_SHA] -- COMMAND [ARGS...]
   alliance-work accept --agent ID --report /abs/report.json [--checkout DIR] [--product /abs/journey.json] [--integration /abs/plan.json] [--dry-run]
   alliance-work reject --agent ID --reason TEXT [--rework TEXT | --park]
@@ -202,9 +198,11 @@ const verifyHelp = `Bind proof to an immutable candidate (verify), then record t
 const removedCommands = {
   autonomy:
     "use `alliance-work handback --phase review|blocked|waiting|active --reason TEXT` (auto-continuation removed)",
+  heartbeat:
+    "removed; Alliance tracks running members natively via Paseo timeline streams (0 tokens) and routes anomalies and semantic-drift checkpoints to the room Supervisor",
   wakeups:
-    "removed in v0.3; rely on Paseo native notifyOnFinish, `alliance-work tell`, and AFK-proof `alliance-work heartbeat`",
-  wait: "removed in v0.3; rely on Paseo native notifyOnFinish or opt-in `alliance-work heartbeat`",
+    "removed in v0.3; rely on Paseo native notifyOnFinish, zero-token native activity monitoring, and `alliance-work tell`",
+  wait: "removed in v0.3; rely on Paseo native notifyOnFinish and zero-token native activity monitoring",
   jobs: "removed in v0.3; observe background processes directly in your session",
   maintenance: "removed in v0.3; use `alliance-work update --wait-idle MIN` when idle",
   usage: "removed in v0.3; inspect usage natively in Paseo",
@@ -384,37 +382,6 @@ try {
           actorId: caller(),
         }),
       );
-    } finally {
-      await client.close();
-    }
-  } else if (command === "heartbeat") {
-    const sub = positional[1];
-    const agentId = flags["--agent"] ?? process.env.PASEO_AGENT_ID;
-    const client = await daemonClient(home, "alliance-heartbeat");
-    try {
-      if (sub === "status" || (!sub && flags["--every"] === undefined)) {
-        output(await client.invokePluginRpc("alliance-work", "heartbeats.list", {}));
-      } else if (sub === "off") {
-        if (!agentId) throw new Error("Usage: alliance-work heartbeat off [--agent ID]");
-        output(await client.invokePluginRpc("alliance-work", "heartbeats.stop", { agentId }));
-      } else if (flags["--every"] !== undefined) {
-        if (!agentId) throw new Error("heartbeat requires --agent ID or PASEO_AGENT_ID");
-        const everyMinutes = Number(flags["--every"]);
-        const hours = flags["--hours"] !== undefined ? Number(flags["--hours"]) : undefined;
-        const maxTicks = flags["--max-ticks"] !== undefined ? Number(flags["--max-ticks"]) : undefined;
-        output(
-          await client.invokePluginRpc("alliance-work", "heartbeats.set", {
-            agentId,
-            everyMinutes,
-            ...(hours !== undefined ? { hours } : {}),
-            ...(maxTicks !== undefined ? { maxTicks } : {}),
-          }),
-        );
-      } else {
-        throw new Error(
-          "Usage: alliance-work heartbeat (--every <min>=5 [--hours <0.25-8>] [--max-ticks <1-12>] | off | status) [--agent ID]",
-        );
-      }
     } finally {
       await client.close();
     }

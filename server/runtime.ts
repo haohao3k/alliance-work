@@ -46,7 +46,6 @@ import { ClaudeSwitch, type IdleRetirement } from "./claude-switch";
 import { failedItemId, findRolloutByItem, stripRolloutFile } from "./codex-rollout";
 import { captureDecisionActor, readDecisionActor } from "./decision-provenance";
 import { Evidence, gitCheckoutIdentity, validateAnalysisEvidence, validateEvidence } from "./evidence.mjs";
-import { listHeartbeats, setHeartbeat, stopHeartbeat } from "./heartbeat";
 import {
   effortFloorNotice,
   REQUEST_UNKNOWN,
@@ -394,7 +393,7 @@ export class AllianceRuntime {
     return { command: `${shellWord(launcher)} --home ${shellWord(this.home)}`, managed: true };
   }
 
-  /** Deterministic 60s watcher/observer/heartbeat/account sweep (zero LLM polling loops). */
+  /** Deterministic 60s watcher/observer/account sweep with Paseo-native timeline tracking (zero LLM polling loops). */
   startWatcher(intervalMs = 60_000) {
     if (this.sweepTimer || this.sweepRound || this.closing) return this.sweepRound ?? Promise.resolve();
     if (this.store.readOnly) {
@@ -731,7 +730,7 @@ export class AllianceRuntime {
       }
     }
     const naming = namingInstruction(profile.role);
-    return `# Current Alliance room\nRoom: ${room.id}\nTitle: ${room.title}\n${workspaceNamingInstruction}\nMission: ${room.mission || "Follow the Human's assignment in this conversation."}\nProject: ${room.cwd}\nDurable assignments and candidate reports/manifests: ${room.artifacts}\n${creates ? `Delegate on this host using native Paseo create_agent with native JSON arguments: { title, provider, initialPrompt, settings } (plus optional workspaceId from create_workspace for another repo or git worktree). Provider value is alias/model (e.g. ${exampleProvider}). Owner roles (hq and lead) have a "high" effort floor. ${naming}\n` : ""}${routing ? `\n${routing}\n` : ""}\nOnly the enabled skills listed below are selected for this runtime.\n${skills}\n\n${lessons ? `${lessons}\n\n` : ""}${cliLine(await this.cliCommand())} Use its handback/verify/accept/tell/heartbeat commands. Run --help for exact arguments.${sending ? `\n\n${sending}` : ""}`;
+    return `# Current Alliance room\nRoom: ${room.id}\nTitle: ${room.title}\n${workspaceNamingInstruction}\nMission: ${room.mission || "Follow the Human's assignment in this conversation."}\nProject: ${room.cwd}\nDurable assignments and candidate reports/manifests: ${room.artifacts}\n${creates ? `Delegate on this host using native Paseo create_agent with native JSON arguments: { title, provider, initialPrompt, settings } (plus optional workspaceId from create_workspace for another repo or git worktree). Provider value is alias/model (e.g. ${exampleProvider}). Owner roles (hq and lead) have a "high" effort floor. ${naming}\n` : ""}${routing ? `\n${routing}\n` : ""}\nOnly the enabled skills listed below are selected for this runtime.\n${skills}\n\n${lessons ? `${lessons}\n\n` : ""}${cliLine(await this.cliCommand())} Use its handback/verify/accept/tell commands. Run --help for exact arguments.${sending ? `\n\n${sending}` : ""}`;
   }
 
   private syncAssignmentOwner(path: string, ownerId: string | null) {
@@ -912,22 +911,7 @@ export class AllianceRuntime {
       handbackAt: now,
       ...(phase === "active" ? { humanEscalation: undefined, quiescentReminder: undefined } : {}),
     });
-    if (phase === "waiting" || phase === "blocked" || phase === "archived") {
-      stopHeartbeat(this.store, id);
-    }
     return { saved: true as const, phase, reason, at: now };
-  }
-
-  setHeartbeat(input: { agentId: string; everyMinutes: number; hours?: number; maxTicks?: number }) {
-    return setHeartbeat(this.store, input);
-  }
-
-  stopHeartbeat(agentId: string) {
-    return { removed: stopHeartbeat(this.store, agentId) };
-  }
-
-  listHeartbeats() {
-    return listHeartbeats(this.store);
   }
 
   async changeMemberOwner(
@@ -992,6 +976,7 @@ export class AllianceRuntime {
     if (!member) return;
     const now = Date.now();
     this.store.updateMember(agent.id, newTurn(turnId, now));
+    this.watcher?.activity.noteTurnStarted(agent.id, turnId, now);
     if (paseo) {
       const live = await paseo.agents
         .ref(agent.id)
@@ -1023,8 +1008,7 @@ export class AllianceRuntime {
     const member = this.store.member(agent.id);
     if (!member) return;
     const now = Date.now();
-
-    // Capture first prompt into assignments/<id>.md, count compactions, and check empty completion safely.
+    this.watcher?.activity.noteTurnEnded(agent.id, turnId, now);
     let compactionsSeen = 0;
     let sawAssistantContent = false;
     let firstPromptText: string | null = null;
@@ -1166,7 +1150,7 @@ export class AllianceRuntime {
       supervisorHealth: undefined,
       humanEscalation: undefined,
     });
-    stopHeartbeat(this.store, id);
+    this.watcher?.activity.noteArchived(id);
   }
 
   async list(paseo: PaseoApi, options?: { readOnly?: boolean }) {
@@ -1291,9 +1275,9 @@ export class AllianceRuntime {
         lastTurnId: member.lastTurnId ?? null,
         decisionBy: member.decisionBy ?? undefined,
         decisionScope: member.decisionScope ?? null,
+        liveActivity: this.watcher?.liveActivity(member.id),
         lifecycle: lifecycles[index],
       })),
-      heartbeats: this.listHeartbeats(),
       obligations: this.obligations.list().map((o) => ({ ...o, ...ownerState(o.ownerId, members) })),
       watcherHealth: { ...this.watcherHealth, daemon: this.daemon },
       lifecycleSummary: summarizeLifecycle(lifecycles),

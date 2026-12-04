@@ -51,7 +51,7 @@ assignment in the native chat.
 
 **Alliance Work** in the Paseo sidebar provides the lean live monitor with two views: **Rooms**
 (filter by `all`, `working`, `attention`, `idle`, search, **Add project**, **Show archived**, open
-obligations, active heartbeats, and one-click session jump) and **Accounts & Pools**. The sidebar
+obligations, live 0-token Paseo tool activity, and one-click session jump) and **Accounts & Pools**. The sidebar
 workspace badge highlights members needing Human decisions, degraded Supervisors, or stalls, and
 the room HQ timeline receives deduplicated zero-prompt alert cards without starting an LLM turn.
 
@@ -74,7 +74,7 @@ milestone.
 alliance-work auth codex --from "$HOME/.codex"
 alliance-work auth status
 alliance-work doctor
-alliance-work status                # workSafety, owners, handback phases, decisions, alerts, heartbeats
+alliance-work status                # workSafety, owners, handback phases, decisions, alerts, live activity
 ```
 
 Shared auth covers **HQ, Supervisor, Lead, Peer and Lens**. Alliance reads the source Codex access
@@ -153,21 +153,22 @@ candidate-bound acceptance with no extra coordination MCP server or second messa
   remove` retrospective pruning), records durable lessons in `<repo>/.alliance/lessons.md` and
   `<home>/lessons.md`, and prepares reversible workflow/skill/prompt PRs in an isolated
   branch/worktree for Human or HQ review.
-- **AFK-safe coordination CLI:** replace runaway continuation and polling loops with native
-  `notifyOnFinish` plus three lean primitives:
+- **AFK-safe coordination CLI & zero-token native tracking:** replace runaway continuation and
+  timer-polling loops with native Paseo `notifyOnFinish`, real-time `timeline.subscribe` monitoring
+  (0 tokens), and two lean primitives:
   - `alliance-work tell <id> (--file <path> | <message...>) [--interrupt]` — non-interrupting by
     default (`steer`); `--interrupt` only for urgent harm or infinite loops; refuses bare `-`.
   - `alliance-work handback --phase active|review|blocked|waiting|archived --reason TEXT` — explicit
     lightweight handback state with zero auto-continuation.
-  - `alliance-work heartbeat --every >=5 [--hours 2] [--max-ticks 4] | off | status` — opt-in for
-    `hq`/`lead` only; auto-stops at zero tokens whenever no active unblocked working children remain
-    or the owner is waiting on the Human.
-  See [Telling, handback and AFK-proof heartbeat](docs/operations.md#telling-handback-and-afk-proof-heartbeat).
-- **Deterministic Watcher & Observer:** a single 60-second sweep auto-denies unattended non-HQ
-  approvals after 5 minutes, flags 45-minute turn stalls once, bounds 10-minute quiescent deadlock
-  reminders to 3 attempts before escalating to `needsHuman` with **0 further prompts**, monitors
-  Supervisor health, appends zero-prompt HQ alert cards, and flushes deduplicated idle-only
-  Supervisor digests. See [Deterministic watcher, observer and alerts](docs/operations.md#deterministic-watcher-observer-and-alerts).
+  See [Telling, handback and zero-token monitoring](docs/operations.md#telling-handback-and-zero-token-monitoring).
+- **Deterministic Watcher, Native Activity Monitor & Supervisor Drift Loop:** a single 60-second
+  sweep paired with Paseo-native `timeline.subscribe` streams tracks active members at **0 LLM
+  tokens**—detecting 15-minute silent hangs, tool-failure loops, out-of-scope edits, 5-minute
+  unattended non-HQ approvals, 45-minute turn stalls, and bounded 3x deadlock reminders (`needsHuman`
+  with 0 further prompts). Work milestones (`drift_check`) and anomalies route to the idle room
+  **Supervisor** to catch semantic drift and improve workflow rules/lessons, while HQ only receives
+  zero-prompt alert cards (`timeline.append`) and never wakes on a clock. See
+  [Deterministic watcher, observer and alerts](docs/operations.md#deterministic-watcher-observer-and-alerts).
 - **Three-layer live model routing & native AGY ACP:** owners choose any model and effort from the
   target role's live catalog (AGY runs native `agy acp` with Gemini-only enforcement and effort in
   the model ID). Capability-tier fallback chains live in `routing.json` (seeded once, never

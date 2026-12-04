@@ -86,7 +86,7 @@ test("user docs and verification map do not instruct invoking removed v0.3 CLI c
     ".agents/skills/verify-alliance/references/features.md",
   ];
   const removedInvocations = [
-    /\balliance-work\s+(?:autonomy|wakeups|wait|jobs|maintenance|usage|metrics)\b/,
+    /\balliance-work\s+(?:autonomy|heartbeat|wakeups|wait|jobs|maintenance|usage|metrics)\b/,
     /\balliance-work\s+members\s+keep\b/,
     /\balliance-work\s+skills\s+add\b/,
     /\bscripts\/(?:fleet-canary|acceptance-autonomy|acceptance-skill-toggles)\.mjs\b/,

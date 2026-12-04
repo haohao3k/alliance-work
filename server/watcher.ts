@@ -2,8 +2,12 @@ import { createHash, randomUUID } from "node:crypto";
 import type { PaseoApi } from "@getpaseo/client";
 import { ALLIANCE_ALERT_KIND, ALLIANCE_ALERT_VERSION } from "../shared/contracts";
 import { responsibleOwner } from "../shared/operations";
+import {
+  type ActivityMonitorOptions,
+  type LiveActivitySnapshot,
+  NativeActivityMonitor,
+} from "./activity-monitor";
 import { availableOwner, decisionChain } from "./authority";
-import { runHeartbeatTick } from "./heartbeat";
 import { enqueueObserverAnomaly, flushDueObserverDigests, SUPERVISOR_EMPTY_LIMIT } from "./observer";
 import { concluded, type MemberRecord, type RoomStore, signInHeld } from "./store";
 
@@ -21,7 +25,7 @@ const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 type LiveAgent = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"];
 type Permission = NonNullable<LiveAgent["pendingPermissions"]>[number];
 
-export interface WatcherOptions {
+export interface WatcherOptions extends ActivityMonitorOptions {
   approvalTimeoutMs?: number;
   stallTimeoutMs?: number;
   quiescentDeadlockMs?: number;
@@ -29,20 +33,24 @@ export interface WatcherOptions {
 }
 
 /**
- * Unified deterministic Watcher for Paseo Alliance rooms:
+ * Unified deterministic Watcher for Paseo Alliance rooms (zero LLM timer polling):
  * 1. Auto-denies unattended member approval prompts after 5 minutes (non-HQ).
- * 2. Flags long-running stalls (>45m) once per turn via HQ alert card + Supervisor digest.
- * 3. Detects quiescent undecided lanes (>10m idle), alerts owner at most 3x, then sets
+ * 2. Tracks running members natively via Paseo `timeline.subscribe` (0 tokens): detects silent
+ *    hangs (>15m without stream events), tool-failure loops, out-of-scope edits, and work
+ *    milestones routed to idle room Supervisors for semantic-drift oversight.
+ * 3. Flags long-running stalls (>45m) once per turn via HQ alert card + Supervisor digest.
+ * 4. Detects quiescent undecided lanes (>10m idle), alerts owner at most 3x, then sets
  *    `humanEscalation` (`needsHuman`) with 0 further prompts (100% AFK-safe).
- * 4. Monitors Supervisor health (native error, emptyStreak >= 2, quota, sign-in).
- * 5. Appends deduplicated `alliance-alert` timeline cards to room HQ (0 prompts / 0 turns).
- * 6. Flushes idle Observer digests and AFK-proof opt-in Heartbeat ticks.
+ * 5. Monitors Supervisor health (native error, emptyStreak >= 2, quota, sign-in).
+ * 6. Appends deduplicated `alliance-alert` timeline cards to room HQ (0 prompts / 0 turns).
+ * 7. Flushes idle Observer digests and one-shot owner notices.
  */
 export class AllianceWatcher {
   private readonly approvalTimeoutMs: number;
   private readonly stallTimeoutMs: number;
   private readonly quiescentDeadlockMs: number;
   private readonly quiescentRepeatMs: number;
+  readonly activity: NativeActivityMonitor;
   private running?: Promise<void>;
   private stopped = false;
 
@@ -55,6 +63,11 @@ export class AllianceWatcher {
     this.stallTimeoutMs = options?.stallTimeoutMs ?? STALL_TIMEOUT_MS;
     this.quiescentDeadlockMs = options?.quiescentDeadlockMs ?? QUIESCENT_DEADLOCK_MS;
     this.quiescentRepeatMs = options?.quiescentRepeatMs ?? QUIESCENT_REPEAT_MS;
+    this.activity = new NativeActivityMonitor(store, now, options);
+  }
+
+  liveActivity(agentId: string): LiveActivitySnapshot | undefined {
+    return this.activity.snapshot(agentId, this.now());
   }
 
   /** Record the moment Paseo reported a member's approval request. */
@@ -86,6 +99,7 @@ export class AllianceWatcher {
 
   async stop() {
     this.stopped = true;
+    this.activity.stop();
     await this.running?.catch(() => undefined);
   }
 
@@ -94,6 +108,9 @@ export class AllianceWatcher {
     const liveAgents = new Map<string, LiveAgent>();
     const listed = await api.agents.list();
     for (const entry of listed.entries) liveAgents.set(entry.agent.id, entry.agent);
+
+    this.activity.syncActive(api, liveAgents);
+    this.activity.evaluateSilentHangs(liveAgents, this.now());
 
     for (const member of this.store.members()) {
       if (this.stopped) return;
@@ -106,7 +123,6 @@ export class AllianceWatcher {
     await this.checkQuiescentDeadlocks(api, liveAgents);
     await this.emitHqAlertCards(pluginApi === undefined ? api : pluginApi);
     await flushDueObserverDigests(api, this.store, this.now());
-    await runHeartbeatTick(api, this.store, this.now(), liveAgents);
   }
 
   private async checkApprovals(id: string, agent: LiveAgent | undefined, listedAt: number, api: PaseoApi) {
@@ -366,6 +382,15 @@ export class AllianceWatcher {
             detail: m.stall.detail,
             memberId: m.id,
             since: m.stall.since,
+          });
+        }
+        for (const liveAlert of this.activity.alerts(m.id)) {
+          alerts.push({
+            key: liveAlert.key,
+            title: liveAlert.title,
+            detail: liveAlert.detail,
+            memberId: m.id,
+            since: liveAlert.since,
           });
         }
       }

@@ -15,6 +15,7 @@ export function needsAttention(member: Member) {
       member.denied ||
       member.supervisorHealth ||
       member.stall ||
+      member.liveActivity?.anomaly ||
       member.lifecycle?.needsHuman ||
       (member.selectedModel && member.runtimeModel && member.selectedModel !== member.runtimeModel),
   );
@@ -25,7 +26,6 @@ export function indexRoomBoard(snapshot: RoomSnapshot | undefined, archived: boo
   const rooms = snapshot?.rooms ?? [];
   const members = (snapshot?.members ?? []).filter((member) => archived || !member.archived);
   const openObligations = (snapshot?.obligations ?? []).filter((item) => item.state === "open");
-  const heartbeats = snapshot?.heartbeats ?? [];
   const counts = { all: members.length, working: 0, attention: 0, idle: 0 };
   const byRoom = new Map(
     rooms.map((room) => [
@@ -34,14 +34,11 @@ export function indexRoomBoard(snapshot: RoomSnapshot | undefined, archived: boo
         room,
         members: [] as Member[],
         obligations: [] as RoomSnapshot["obligations"],
-        heartbeats: [] as RoomSnapshot["heartbeats"],
         attention: 0,
       },
     ]),
   );
-  const roomByMember = new Map<string, string>();
   for (const member of members) {
-    roomByMember.set(member.id, member.roomId);
     const group = activityState(member).group;
     if (group === "working" || group === "idle") counts[group]++;
     const attention = needsAttention(member);
@@ -53,15 +50,11 @@ export function indexRoomBoard(snapshot: RoomSnapshot | undefined, archived: boo
     }
   }
   for (const obligation of openObligations) byRoom.get(obligation.roomId)?.obligations.push(obligation);
-  for (const hb of heartbeats) {
-    const rid = roomByMember.get(hb.agentId);
-    if (rid) byRoom.get(rid)?.heartbeats.push(hb);
-  }
   for (const group of byRoom.values())
     group.members.sort(
       (a, b) => activityState(a).order - activityState(b).order || a.title.localeCompare(b.title),
     );
-  return { rooms, members, openObligations, heartbeats, counts, byRoom };
+  return { rooms, members, openObligations, counts, byRoom };
 }
 
 export function filterRoomBoard(
@@ -84,9 +77,9 @@ export function filterRoomBoard(
       ),
     }))
     .filter(
-      ({ room, members, obligations, heartbeats }) =>
+      ({ room, members, obligations }) =>
         members.length ||
-        ((filter === "all" || obligations.length || heartbeats.length) &&
+        ((filter === "all" || obligations.length) &&
           (!needle || `${room.title} ${room.cwd}`.toLowerCase().includes(needle))),
     );
 }

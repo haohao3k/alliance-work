@@ -257,28 +257,15 @@ test("native Paseo switches release roots and restores the previous plugin after
       });
     const handedBack = asAgent("handback", "--phase", "review", "--reason", "Native fixture ready");
     assert.equal(handedBack.status, 0, handedBack.stderr);
-    const hbOn = asAgent("heartbeat", "--every", "10", "--max-ticks", "2");
-    assert.equal(hbOn.status, 0, hbOn.stderr);
     const leanState = (await client.invokePluginRpc("alliance-work", "rooms.list", {})) as {
       members: { id: string; handbackPhase?: string; handbackReason?: string }[];
-      heartbeats: { agentId: string; everyMinutes: number; maxTicks: number }[];
     };
     const leanMember = leanState.members.find((m) => m.id === created.id);
     assert.equal(leanMember?.handbackPhase, "review");
     assert.equal(leanMember?.handbackReason, "Native fixture ready");
-    const leanHb = leanState.heartbeats.find((h) => h.agentId === created.id);
-    assert.deepEqual(leanHb && [leanHb.everyMinutes, leanHb.maxTicks], [10, 2]);
-    const hbOff = asAgent("heartbeat", "off");
-    assert.equal(hbOff.status, 0, hbOff.stderr);
-    const afterHbOff = (await client.invokePluginRpc("alliance-work", "rooms.list", {})) as {
-      heartbeats: { agentId: string }[];
-    };
-    assert.equal(
-      afterHbOff.heartbeats.some((h) => h.agentId === created.id),
-      false,
-    );
     for (const removed of [
       ["autonomy", "checkpoint"],
+      ["heartbeat", "--every", "10"],
       ["jobs", "track"],
       ["wait", "--minutes", "5"],
     ]) {

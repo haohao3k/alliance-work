@@ -2,6 +2,14 @@
 
 Mở project bằng giao diện native của Paseo, chọn profile **Alliance HQ / Supervisor / Lead / Peer / Lens**, rồi giao việc trực tiếp trong chat.
 
+## Mở 1 HQ quản lý nhiều project (`~/alliance-workspace`)
+
+Nếu bạn muốn **chỉ nói chuyện với 1 HQ duy nhất** để điều phối toàn bộ các repo trên máy:
+
+1. Mở Paseo UI → bấm **Add project** → trỏ đúng vào thư mục **`~/alliance-workspace`** (do installer tự tạo sẵn cùng `AGENTS.md`, `PROJECTS.md`, `notes/`, `reports/`).
+2. Cập nhật bảng **`PROJECTS.md`** (tên project → đường dẫn repo trên máy), hoặc bảo chính HQ quét thư mục code của bạn để cập nhật.
+3. Tạo **1 agent HQ duy nhất** trong project đó (ví dụ `alliance-claude-hq`, `alliance-codex-hq` hoặc `alliance-agy-hq`, effort **`high`**) và giao mọi đầu việc tại đây. HQ sẽ không code trong `~/alliance-workspace`, mà tự gọi `create_workspace(isolation: "local", path: "<repo>")` để mở Lead/Peer/Lens đúng vào từng repo đích và báo kết quả tập trung lại cho bạn.
+
 Trên macOS, sau khi [bật Devin ACP và đăng nhập theo role](operations.md#devin-acp-on-macos),
 Lead có thể giao việc cho `alliance-devin-peer` giống các harness khác trong cùng room.
 
@@ -14,9 +22,9 @@ worktree khớp duy nhất một room của repository). Nếu nhiều room cùn
 Màn hình **Alliance Work** ở sidebar Paseo gồm 2 tab gọn:
 
 - **Rooms:** lọc `all`, `working`, `attention`, `idle`, tìm theo tên room/member, bật **Show archived**,
-  **Refresh**, xem thanh tổng hợp (`Awaiting decision`, `Needs Human`, `Active heartbeats`,
-  `Open obligations`), danh sách nghĩa vụ mở theo từng room, và bấm thẳng vào member để mở đúng
-  session native.
+  **Refresh**, xem thanh tổng hợp (`Awaiting decision`, `Needs Human`, `Open obligations`), theo dõi
+  live tool activity 0-token của từng member đang chạy, danh sách nghĩa vụ mở theo từng room, và bấm
+  thẳng vào member để mở đúng session native.
 - **Accounts & Pools:** xem usage, pool và binding cho Claude/Codex trên host đang chọn.
 
 Ngoài ra, badge **Alliance Attention** ở sidebar báo các project có `Needs Human`, Supervisor suy
@@ -73,18 +81,16 @@ Chi tiết vai trò và cổng tạo agent xem ở [Roles, SLP prompts and creat
      điều phối trên **nhánh/worktree tách riêng** (có thể revert) để Human hoặc HQ duyệt trước khi
      merge/reload.
 
-## Phối hợp, bàn giao và chống đốt quota khi AFK
+## Phối hợp, bàn giao và giám sát native 0-token khi AFK
 
-Alliance loại bỏ hoàn toàn các vòng lặp tự tiếp tục (`autonomy`) và scheduler nhắc việc chồng chéo
-cũ. Dựa vào `notifyOnFinish` native của Paseo kết hợp 3 lệnh tối giản (chi tiết trong
-[Telling, handback and AFK-proof heartbeat](operations.md#telling-handback-and-afk-proof-heartbeat)):
+Alliance loại bỏ hoàn toàn các vòng lặp tự tiếp tục (`autonomy`) và timer-heartbeat đánh thức LLM
+định kỳ. Thay vào đó dùng `notifyOnFinish` native của Paseo, theo dõi stream 0-token (`timeline.subscribe`),
+và 2 lệnh gọn (chi tiết trong
+[Telling, handback and zero-token monitoring](operations.md#telling-handback-and-zero-token-monitoring)):
 
 ```sh
 alliance-work tell <agent-id> (--file <path> | <message...>) [--interrupt]
 alliance-work handback [--agent ID] --phase active|review|blocked|waiting|archived --reason TEXT
-alliance-work heartbeat --every 15 [--hours 2] [--max-ticks 4] [--agent ID]
-alliance-work heartbeat status
-alliance-work heartbeat off [--agent ID]
 ```
 
 - **`tell`:** gửi thông điệp tới member đang sống. Mặc định dùng chế độ không ngắt ngang (`steer`);
@@ -92,13 +98,16 @@ alliance-work heartbeat off [--agent ID]
   member đã archive hoặc đang chờ permission.
 - **`handback`:** sau khi lưu artifact và chạy `verify`, member ghi
   `alliance-work handback --phase review --reason TEXT` (hoặc `--phase blocked` nếu kẹt quyết định/quyền
-  bên ngoài) rồi kết thúc lượt — không cần gửi thêm prompt bàn giao riêng. Khi đặt `waiting`,
-  `blocked` hoặc `archived`, heartbeat của chính member đó tự tắt ngay.
-- **`heartbeat` (tự chọn, 100% AFK-safe):** chỉ `hq` hoặc `lead` được bật trong các slice dài/rủi ro
-  để chủ động soi `get_agent_activity` của Peer. Giới hạn cứng: `--every` ≥ `5` phút, mặc định tối
-  đa `2` giờ và `4` tick. **Tự hủy ngay với 0 token** khi không còn child đang chạy không bị kẹt
-  duyệt, khi owner đang chờ Human (`waiting`/`blocked`/`needsHuman`), khi bị hold quota/sign-in,
-  hoặc khi chạm `maxTicks`/hết hạn. Nhớ chạy `alliance-work heartbeat off` khi các Peer đã xong.
+  bên ngoài) rồi kết thúc lượt — không cần gửi thêm prompt bàn giao riêng.
+- **Theo dõi Paseo-native 0-token & giám sát semantic drift cho Supervisor:**
+  - Plugin tự subscribe `timeline.subscribe` khi `lead`/`peer`/`lens` đang chạy (**0 token LLM** khi
+    chạy bình thường): bắt tức thì **silent hang** (≥ 15 phút không có event mới), **tool failure loop**
+    (≥ 4 lỗi liên tiếp hoặc 3 lỗi giống nhau), và **scope drift** (Peer/Lens sửa file ngoài workspace/artifacts/tmp).
+  - Các mốc công việc lớn (`drift_check`: sửa nhiều file/nhiều tool call trong lượt) và bất thường được
+    gom digest gửi cho **Supervisor** rảnh để soi **semantic drift** so với brief/Constraints, góp ý 1
+    lần qua `tell` và đúc rút thành bài học bền vào `.alliance/lessons.md` hoặc PR tối ưu workflow.
+  - **HQ không bao giờ bị đánh thức theo đồng hồ** — chỉ nhận thẻ cảnh báo `alliance-alert` 0-token
+    trên timeline và chỉ thức khi Lead/Peer xong (`notifyOnFinish`) hoặc có escalation thật.
 
 ### Watcher & Observer tất định
 

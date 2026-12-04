@@ -18,7 +18,7 @@ One accountable owner carries the Human outcome end-to-end. Reuse responsible se
 
 ## Continuity & handoffs
 
-- **Opt-in AFK-safe heartbeat:** during long/risky Peer slices, HQ or Lead may run `alliance-work heartbeat --every 15` (min 5m, default cap 2h / 4 ticks; auto-stops when 0 active working children remain or when waiting on Human) to inspect progress while idle and intervene via `tell <id> --interrupt`, then run `heartbeat off` once settled.
+- **Zero-token native monitoring (no timer polling):** HQ and Lead never run timer heartbeats or poll active lanes. Rely on Paseo native `notifyOnFinish` for completion; Alliance's Watcher tracks active streams natively at 0 tokens (silent hangs, tool-failure loops, out-of-scope edits) and routes work milestones and anomalies to the room Supervisor for semantic-drift oversight. Intervene via `alliance-work tell <id> --interrupt` only on verified drift or an infinite loop.
 - **Fresh-session rotation:** after >=2 compactions or at milestone boundaries, hand off to a fresh session with the requirement table, open decisions, and obligations.
 - **Obligations & ownership:** persist material cross-turn work with `alliance-work obligations`. Transfer ownership via `members owner --agent ID --owner OWNER_ID --revision N --evidence FILE` and reconcile parentage/obligations explicitly.
 - **Project skills:** register in `.alliance/skills.json`; never alter Human daily profiles.

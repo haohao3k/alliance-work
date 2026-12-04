@@ -47,7 +47,6 @@ function snapshot(): RoomSnapshot {
         archived: true,
       },
     ],
-    heartbeats: [],
     obligations: [],
   } as unknown as RoomSnapshot;
 }
@@ -73,19 +72,21 @@ test("search and session filters reveal matching sessions inside initially colla
   assert.equal(projectIsExpanded(false, { focused: true, filter: "all", search: "" }), true);
 });
 
-test("session filters retain projects with open obligations or active heartbeats", () => {
+test("session filters retain projects with open obligations and flag live native activity anomalies", () => {
   const data = snapshot();
   data.obligations.push({ roomId: "c", state: "open" } as RoomSnapshot["obligations"][number]);
   data.obligations.push({ roomId: "b", state: "fulfilled" } as RoomSnapshot["obligations"][number]);
-  data.heartbeats.push({
-    agentId: "running",
-    role: "lead",
-    everyMinutes: 15,
-    nextAt: 1000,
-    until: 2000,
-    maxTicks: 4,
-    ticksSent: 1,
-    createdAt: 0,
+  Object.assign(data.members[1], {
+    liveActivity: {
+      lastEventAt: 1000,
+      toolCalls: 6,
+      failedToolCalls: 4,
+      consecutiveFailures: 4,
+      lastTool: "shell",
+      lastFilePath: null,
+      silenceMs: 0,
+      anomaly: "tool-loop",
+    },
   });
   const board = indexRoomBoard(data, false);
   const groups = filterRoomBoard(board, { project: null, filter: "working", search: "" });
@@ -93,7 +94,7 @@ test("session filters retain projects with open obligations or active heartbeats
     groups.map(({ room }) => room.id),
     ["a", "c"],
   );
-  assert.equal(groups[0].heartbeats.length, 1);
+  assert.equal(groups[0].attention, 1);
   assert.equal(groups[1].obligations.length, 1);
   const searched = filterRoomBoard(board, { project: null, filter: "all", search: "Alpha" });
   const visible = new Set(searched.map(({ room }) => room.id));

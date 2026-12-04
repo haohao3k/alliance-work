@@ -7,7 +7,6 @@ import { ObligationRecord } from "./obligations";
 export const Role = z.enum(["hq", "supervisor", "lead", "peer", "lens"]);
 export const Harness = z.enum(["codex", "claude", "pi", "devin", "agy"]);
 export const HandbackPhase = z.enum(["active", "review", "blocked", "waiting", "archived"]);
-export const HeartbeatRole = z.enum(["hq", "lead"]);
 export const ALLIANCE_ALERT_KIND = "alliance-alert";
 export const ALLIANCE_ALERT_VERSION = 1;
 
@@ -20,17 +19,18 @@ export const AllianceAlertData = z.object({
   since: z.number(),
 });
 
-export const HeartbeatRecord = z.object({
-  agentId: z.string().min(1),
-  role: HeartbeatRole,
-  everyMinutes: z.number().int().min(5).max(240),
-  nextAt: z.number(),
-  until: z.number(),
-  maxTicks: z.number().int().min(1).max(12),
-  ticksSent: z.number().int().nonnegative(),
-  createdAt: z.number(),
+export const LiveActivity = z.object({
+  lastEventAt: z.number(),
+  toolCalls: z.number().int().nonnegative(),
+  failedToolCalls: z.number().int().nonnegative(),
+  consecutiveFailures: z.number().int().nonnegative(),
+  lastTool: z.string().nullable(),
+  lastFilePath: z.string().nullable(),
+  silenceMs: z.number().int().nonnegative(),
+  anomaly: z.enum(["silent-hang", "tool-loop", "scope-drift"]).nullable(),
+  anomalyDetail: z.string().nullable().optional(),
 });
-export type HeartbeatEntry = z.infer<typeof HeartbeatRecord>;
+export type LiveActivityEntry = z.infer<typeof LiveActivity>;
 
 export const DecisionActor = z.object({
   kind: z.enum(["ai", "human"]),
@@ -153,11 +153,12 @@ export const Member = z.object({
     .object({
       turnId: z.string(),
       key: z.string(),
-      kind: z.literal("long-working"),
+      kind: z.enum(["long-working", "silent-hang", "tool-loop", "scope-drift"]),
       detail: z.string(),
       since: z.number(),
     })
     .optional(),
+  liveActivity: LiveActivity.optional(),
   claudeAccount: z.string().optional(),
   codexAccount: z.string().optional(),
   lastAccountSwitch: z
@@ -176,7 +177,6 @@ export const roomList = defineRpc({
   output: z.object({
     rooms: z.array(Room),
     members: z.array(Member),
-    heartbeats: z.array(HeartbeatRecord),
     obligations: z.array(
       ObligationRecord.safeExtend({
         blockedOn: z.array(z.string()),
@@ -281,29 +281,6 @@ export const memberHandback = defineRpc({
     reason: z.string(),
     at: z.number(),
   }),
-});
-
-export const heartbeatSet = defineRpc({
-  name: "heartbeats.set",
-  input: z.object({
-    agentId: z.string().min(1),
-    everyMinutes: z.number().int().min(5).max(240),
-    hours: z.number().min(0.25).max(8).optional(),
-    maxTicks: z.number().int().min(1).max(12).optional(),
-  }),
-  output: HeartbeatRecord,
-});
-
-export const heartbeatStop = defineRpc({
-  name: "heartbeats.stop",
-  input: z.object({ agentId: z.string().min(1) }),
-  output: z.object({ removed: z.boolean() }),
-});
-
-export const heartbeatList = defineRpc({
-  name: "heartbeats.list",
-  input: z.object({}),
-  output: z.array(HeartbeatRecord),
 });
 
 export const memberDisposition = defineRpc({

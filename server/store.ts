@@ -3,13 +3,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { PluginHookAgent } from "@getpaseo/plugin/server";
 import type { z } from "zod";
-import type {
-  Acceptance,
-  HandbackPhaseName,
-  HeartbeatEntry,
-  RoleName,
-  RoomRecord,
-} from "../shared/contracts";
+import type { Acceptance, HandbackPhaseName, RoleName, RoomRecord } from "../shared/contracts";
 import type { Contributor } from "../shared/integration.mjs";
 import type { Obligation } from "../shared/obligations";
 import { accountsOf, apartFromLimit, harnessOf, heldByLimits } from "../shared/operations";
@@ -33,7 +27,7 @@ export interface SupervisorHealth {
 export interface MemberStall {
   turnId: string;
   key: string;
-  kind: "long-working";
+  kind: "long-working" | "silent-hang" | "tool-loop" | "scope-drift";
   detail: string;
   since: number;
 }
@@ -176,7 +170,6 @@ export class RoomStore {
       CREATE TABLE IF NOT EXISTS obligations(key TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS obligation_history(key TEXT NOT NULL, revision INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY(key,revision));
       CREATE TABLE IF NOT EXISTS room_model_policies(roomId TEXT PRIMARY KEY, revision INTEGER NOT NULL, data TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS heartbeats(agentId TEXT PRIMARY KEY, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS observer_digests(id TEXT PRIMARY KEY, roomId TEXT NOT NULL, observerId TEXT NOT NULL, status TEXT NOT NULL, data TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS kv(key TEXT PRIMARY KEY, value TEXT NOT NULL, updatedAt INTEGER NOT NULL);`);
   }
@@ -221,32 +214,6 @@ export class RoomStore {
 
   kvDelete(key: string) {
     this.db.prepare("DELETE FROM kv WHERE key=?").run(key);
-  }
-
-  heartbeats(): HeartbeatEntry[] {
-    return (this.db.prepare("SELECT data FROM heartbeats ORDER BY agentId").all() as { data: string }[]).map(
-      (r) => JSON.parse(r.data) as HeartbeatEntry,
-    );
-  }
-
-  heartbeat(agentId: string): HeartbeatEntry | null {
-    const row = this.db.prepare("SELECT data FROM heartbeats WHERE agentId=?").get(agentId) as
-      | { data: string }
-      | undefined;
-    return row ? (JSON.parse(row.data) as HeartbeatEntry) : null;
-  }
-
-  saveHeartbeat(entry: HeartbeatEntry) {
-    this.db
-      .prepare(
-        "INSERT INTO heartbeats(agentId,data) VALUES(?,?) ON CONFLICT(agentId) DO UPDATE SET data=excluded.data",
-      )
-      .run(entry.agentId, JSON.stringify(entry));
-  }
-
-  deleteHeartbeat(agentId: string): boolean {
-    const res = this.db.prepare("DELETE FROM heartbeats WHERE agentId=?").run(agentId);
-    return Number(res.changes) > 0;
   }
 
   observerDigests(filter?: {

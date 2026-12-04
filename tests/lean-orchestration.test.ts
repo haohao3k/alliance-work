@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pauseScheduler, resumeScheduler } from "../scripts/maintenance.mjs";
+import { DRIFT_EDIT_FILES_THRESHOLD, SILENT_HANG_MS, TOOL_LOOP_FAILURES } from "../server/activity-monitor";
 import {
   acceptedContributors,
   authorizeDecision,
@@ -11,14 +12,6 @@ import {
   decisionChain,
   describeLifecycle,
 } from "../server/authority";
-import {
-  HEARTBEAT_DEFAULT_MAX_TICKS,
-  HEARTBEAT_MIN_EVERY_MINUTES,
-  listHeartbeats,
-  runHeartbeatTick,
-  setHeartbeat,
-  stopHeartbeat,
-} from "../server/heartbeat";
 import { enqueueObserverAnomaly, flushDueObserverDigests, selectObservers } from "../server/observer";
 import { AllianceRuntime } from "../server/runtime";
 import { type MemberRecord, RoomStore } from "../server/store";
@@ -78,6 +71,10 @@ function fakePaseo(agents: Record<string, any>) {
   const sent: Array<{ id: string; text: string; options: any }> = [];
   const denied: Array<{ id: string; requestId: string; response: any }> = [];
   const timelineCards: Array<{ id: string; item: any }> = [];
+  const listeners = new Map<string, Set<(event: any) => void>>();
+  const emitStream = (id: string, event: any) => {
+    for (const fn of listeners.get(id) ?? []) fn({ type: "agent_stream", agentId: id, event });
+  };
   const api: any = {
     agents: {
       list: async () => ({ entries: Object.values(agents).map((agent) => ({ agent })) }),
@@ -99,6 +96,19 @@ function fakePaseo(agents: Record<string, any>) {
           append: async (item: any) => {
             timelineCards.push({ id, item });
           },
+          subscribe: (handler: (event: any) => void) => {
+            let set = listeners.get(id);
+            if (!set) {
+              set = new Set();
+              listeners.set(id, set);
+            }
+            set.add(handler);
+            const unsub = () => {
+              set?.delete(handler);
+              if (set?.size === 0) listeners.delete(id);
+            };
+            return Object.assign(unsub, { ready: Promise.resolve() });
+          },
         },
       }),
     },
@@ -115,7 +125,7 @@ function fakePaseo(agents: Record<string, any>) {
       }),
     },
   };
-  return { api, sent, denied, timelineCards };
+  return { api, sent, denied, timelineCards, emitStream, listeners };
 }
 
 test("SLP 3-layer prompts fit budgets, persist anti-patterns & Demonthorn rules without leaking to Peer/Lens", async () => {
@@ -164,68 +174,163 @@ test("SLP 3-layer prompts fit budgets, persist anti-patterns & Demonthorn rules 
   assert.match(friction, /keep.*simplify.*remove/i);
 });
 
-test("AFK-proof heartbeat: enforces roles/min interval, auto-stops on 0 active children, approval block, waiting owner, and maxTicks", async () => {
-  const { dir, cleanup } = await makeTempHome();
+test("Paseo-native zero-token activity monitor: detects silent-hang, tool-loop, scope-drift, and routes Supervisor drift checkpoints with 0 HQ wakeups", async () => {
+  const { dir, repo, cleanup } = await makeTempHome();
   try {
     const store = new RoomStore(dir);
-    seedRoom(store, dir);
-    seedMember(store, { id: "hq-1", role: "hq" });
-    seedMember(store, { id: "lead-1", role: "lead", parentId: "hq-1" });
-    seedMember(store, { id: "peer-1", role: "peer", parentId: "lead-1" });
-    seedMember(store, { id: "sup-1", role: "supervisor", parentId: "hq-1" });
+    seedRoom(store, repo);
+    let clock = 5_000_000;
+    const watcher = new AllianceWatcher(store, () => clock);
 
-    assert.throws(() => setHeartbeat(store, { agentId: "peer-1", everyMinutes: 15 }), /only HQ or Lead/);
-    assert.throws(() => setHeartbeat(store, { agentId: "sup-1", everyMinutes: 15 }), /only HQ or Lead/);
-    assert.throws(
-      () => setHeartbeat(store, { agentId: "lead-1", everyMinutes: HEARTBEAT_MIN_EVERY_MINUTES - 1 }),
-      /at least 5 minutes/,
+    seedMember(store, { id: "hq-1", role: "hq", cwd: repo });
+    seedMember(store, { id: "sup-1", role: "supervisor", parentId: "hq-1", cwd: repo });
+    seedMember(store, { id: "lead-1", role: "lead", parentId: "hq-1", cwd: repo });
+    seedMember(store, {
+      id: "peer-1",
+      role: "peer",
+      parentId: "lead-1",
+      cwd: repo,
+      activeTurnStartedAt: clock,
+      lastTurnId: "t-live",
+    });
+
+    const agents: Record<string, any> = {
+      "hq-1": { id: "hq-1", status: "idle", archivedAt: null, pendingPermissions: [], activeTurn: null },
+      "sup-1": { id: "sup-1", status: "idle", archivedAt: null, pendingPermissions: [], activeTurn: null },
+      "lead-1": { id: "lead-1", status: "idle", archivedAt: null, pendingPermissions: [], activeTurn: null },
+      "peer-1": {
+        id: "peer-1",
+        status: "running",
+        archivedAt: null,
+        pendingPermissions: [],
+        activeTurn: { turnId: "t-live", startedAt: new Date(clock).toISOString() },
+      },
+    };
+    const { api, sent, timelineCards, emitStream, listeners } = fakePaseo(agents);
+
+    // 1) Sweep attaches native timeline subscription ONLY for active monitored member (peer-1), 0 LLM prompts sent
+    await watcher.sweep(api);
+    assert.equal(watcher.activity.subscriptionCount(), 1);
+    assert.equal(listeners.has("peer-1"), true);
+    assert.equal(listeners.has("hq-1"), false);
+    assert.equal(sent.length, 0);
+
+    // 2) Healthy stream activity keeps silent-hang away (0 tokens, 0 alerts)
+    clock += 10 * 60_000;
+    emitStream("peer-1", {
+      type: "timeline",
+      turnId: "t-live",
+      item: {
+        type: "tool_call",
+        callId: "c-ok",
+        name: "edit",
+        status: "completed",
+        error: null,
+        detail: { type: "edit", filePath: join(repo, "src/app.ts") },
+      },
+    });
+    await watcher.sweep(api);
+    assert.equal(watcher.liveActivity("peer-1")?.toolCalls, 1);
+    assert.equal(watcher.liveActivity("peer-1")?.anomaly, null);
+    assert.equal(sent.length, 0);
+    assert.equal(timelineCards.length, 0);
+
+    // 3) Silent hang after SILENT_HANG_MS with no stream activity -> 0-token HQ alert card + Supervisor digest (HQ never woken!)
+    clock += SILENT_HANG_MS + 1_000;
+    await watcher.sweep(api);
+    assert.equal(watcher.liveActivity("peer-1")?.anomaly, "silent-hang");
+    assert.equal(
+      timelineCards.some((c) => c.id === "hq-1" && c.item.data.title === "Silent hang (peer)"),
+      true,
+    );
+    assert.equal(sent.filter((m) => m.id === "hq-1").length, 0, "HQ must never be woken on a timer or hang");
+    assert.equal(sent.filter((m) => m.id === "sup-1").length, 1);
+    assert.match(sent[0].text, /silent_hang/);
+
+    // 4) Tool failure loop (TOOL_LOOP_FAILURES consecutive failures, deduped by callId) -> immediate tool-loop anomaly
+    clock += 11 * 60_000;
+    for (let i = 1; i <= TOOL_LOOP_FAILURES; i++) {
+      emitStream("peer-1", {
+        type: "timeline",
+        turnId: "t-live",
+        item: {
+          type: "tool_call",
+          callId: `c-fail-${i}`,
+          name: "shell",
+          status: "failed",
+          error: `exit ${i}`,
+          detail: { type: "shell", command: `npm test -- case-${i}` },
+        },
+      });
+    }
+    await watcher.sweep(api);
+    assert.equal(watcher.liveActivity("peer-1")?.anomaly, "tool-loop");
+    assert.equal(
+      timelineCards.some((c) => c.id === "hq-1" && c.item.data.title === "Tool failure loop (peer)"),
+      true,
+    );
+    assert.equal(sent.filter((m) => m.id === "hq-1").length, 0);
+    assert.equal(
+      sent.some((m) => m.id === "sup-1" && m.text.includes("tool_loop")),
+      true,
     );
 
-    const t0 = 1_000_000;
-    const entry = setHeartbeat(store, { agentId: "lead-1", everyMinutes: 10, maxTicks: 2, now: t0 });
-    assert.equal(entry.maxTicks, 2);
-    assert.equal(listHeartbeats(store).length, 1);
+    // 5) Out-of-scope edit outside workspace/artifacts/tmp -> immediate scope-drift signal
+    clock += 11 * 60_000;
+    emitStream("peer-1", {
+      type: "timeline",
+      turnId: "t-live",
+      item: {
+        type: "tool_call",
+        callId: "c-escape",
+        name: "write",
+        status: "completed",
+        error: null,
+        detail: { type: "write", filePath: "/etc/outside-workspace.conf" },
+      },
+    });
+    await watcher.sweep(api);
+    assert.equal(watcher.liveActivity("peer-1")?.anomaly, "scope-drift");
+    assert.equal(
+      timelineCards.some((c) => c.id === "hq-1" && c.item.data.title === "Out-of-scope edit (peer)"),
+      true,
+    );
+    assert.equal(
+      sent.some((m) => m.id === "sup-1" && m.text.includes("scope_drift")),
+      true,
+    );
 
-    // 1) Active working child exists -> sends tick 1/2
-    const agents: Record<string, any> = {
-      "lead-1": { id: "lead-1", status: "idle", archivedAt: null, pendingPermissions: [], activeTurn: null },
-      "peer-1": { id: "peer-1", status: "running", archivedAt: null, pendingPermissions: [], activeTurn: {} },
-    };
-    const { api, sent } = fakePaseo(agents);
-    const tick1 = await runHeartbeatTick(api, store, t0 + 10 * 60_000);
-    assert.equal(tick1.sent, 1);
-    assert.equal(tick1.removed, 0);
-    assert.match(sent[0].text, /\(tick 1\/2\)/);
+    // 6) High-edit milestone -> semantic-drift checkpoint routed to idle Supervisor (never HQ)
+    clock += 11 * 60_000;
+    for (let i = 1; i <= DRIFT_EDIT_FILES_THRESHOLD; i++) {
+      emitStream("peer-1", {
+        type: "timeline",
+        turnId: "t-live",
+        item: {
+          type: "tool_call",
+          callId: `c-edit-${i}`,
+          name: "edit",
+          status: "completed",
+          error: null,
+          detail: { type: "edit", filePath: join(repo, `src/file-${i}.ts`) },
+        },
+      });
+    }
+    await watcher.sweep(api);
+    assert.equal(
+      sent.some((m) => m.id === "sup-1" && m.text.includes("drift_check")),
+      true,
+    );
+    assert.equal(sent.filter((m) => m.id === "hq-1").length, 0);
 
-    // 2) Child becomes blocked on permission -> 0 unblocked active children -> auto-deletes heartbeat (0 tokens)
-    agents["peer-1"].pendingPermissions = [{ id: "perm-1" }];
-    const tick2 = await runHeartbeatTick(api, store, t0 + 20 * 60_000);
-    assert.equal(tick2.sent, 0);
-    assert.equal(tick2.removed, 1);
-    assert.equal(listHeartbeats(store).length, 0);
+    // 7) When member becomes idle, subscription auto-detaches (no leaked listeners)
+    agents["peer-1"].status = "idle";
+    agents["peer-1"].activeTurn = null;
+    await watcher.sweep(api);
+    assert.equal(watcher.activity.subscriptionCount(), 0);
+    assert.equal(listeners.size, 0);
 
-    // 3) Owner waiting on Human -> auto-deletes even if child is running (0 tokens)
-    agents["peer-1"].pendingPermissions = [];
-    setHeartbeat(store, { agentId: "lead-1", everyMinutes: 10, now: t0 });
-    store.updateMember("lead-1", { handbackPhase: "waiting", handbackReason: "awaiting human" });
-    const tick3 = await runHeartbeatTick(api, store, t0 + 10 * 60_000);
-    assert.equal(tick3.sent, 0);
-    assert.equal(tick3.removed, 1);
-
-    // 4) Default maxTicks = 4: hitting final tick removes heartbeat immediately
-    store.updateMember("lead-1", { handbackPhase: "active" });
-    const entryDefault = setHeartbeat(store, { agentId: "lead-1", everyMinutes: 5, maxTicks: 1, now: t0 });
-    assert.equal(HEARTBEAT_DEFAULT_MAX_TICKS, 4);
-    assert.equal(entryDefault.maxTicks, 1);
-    const tick4 = await runHeartbeatTick(api, store, t0 + 5 * 60_000);
-    assert.equal(tick4.sent, 1);
-    assert.equal(tick4.removed, 1);
-    assert.equal(listHeartbeats(store).length, 0);
-
-    // 5) stopHeartbeat removes explicitly
-    setHeartbeat(store, { agentId: "hq-1", everyMinutes: 15, now: t0 });
-    assert.equal(stopHeartbeat(store, "hq-1"), true);
-    assert.equal(stopHeartbeat(store, "hq-1"), false);
+    await watcher.stop();
     store.close();
   } finally {
     await cleanup();

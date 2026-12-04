@@ -28,9 +28,6 @@ import {
 } from "./shared/claude-account-contracts";
 import {
   directoryList,
-  heartbeatList,
-  heartbeatSet,
-  heartbeatStop,
   memberAcceptCheck,
   memberDisposition,
   memberHandback,
@@ -145,16 +142,13 @@ export default function contribute(server: PluginServerContext) {
     (await get(paseo)).obligations.action(input, paseo),
   );
 
-  // Coordination: tell, handback, AFK-proof heartbeat, rooms, members, acceptance
+  // Coordination: tell, handback, rooms, members, acceptance (zero LLM timer polling)
   server.handle(memberTell, async (input, { paseo }) =>
     (await get(paseo)).tell(input.agentId, input.message, { interrupt: input.interrupt }, paseo),
   );
   server.handle(memberHandback, async (input) =>
     (await get()).handback(input.agentId, input.phase, input.reason, input.actorId),
   );
-  server.handle(heartbeatSet, async (input) => (await get()).setHeartbeat(input));
-  server.handle(heartbeatStop, async ({ agentId }) => (await get()).stopHeartbeat(agentId));
-  server.handle(heartbeatList, async () => (await get()).listHeartbeats());
   server.handle(memberOwner, async (input, { paseo }) =>
     (await get(paseo)).changeMemberOwner(input.agentId, input.ownerId, input.revision, input.evidence, paseo),
   );

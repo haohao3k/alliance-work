@@ -1,6 +1,7 @@
 import type { RoleName } from "./contracts";
 
 const labels: Record<RoleName, string> = {
+  director: "director",
   hq: "hq",
   supervisor: "sup",
   lead: "lead",
@@ -49,7 +50,7 @@ export function namedWorkspace(title: string): { scientist: string; project: str
 
 /** Keep project identity separate from task text, including already formatted titles. */
 export function projectName(value: string): string {
-  const formatted = /^\[(?:hq|sup|supervisor|lead|peer|lens|team)\]\s*\[([^\]]+)\]/iu.exec(value);
+  const formatted = /^\[(?:director|hq|sup|supervisor|lead|peer|lens|team)\]\s*\[([^\]]+)\]/iu.exec(value);
   return (
     compact((formatted?.[1] ?? namedWorkspace(value)?.project ?? value).replace(/[[\]]/gu, " "), 48) ||
     "Project"
@@ -81,12 +82,14 @@ export function workspaceTitle(project: string): string {
 
 export function agentTitle(project: string, role: RoleName, task = "", knownProjects: string[] = []): string {
   let summary = (task.split(/\r?\n/u).find((line) => line.trim()) ?? "").replace(/^\s*#{1,6}\s+/u, "").trim();
-  const formatted = /^\[(?:hq|sup|supervisor|lead|peer|lens)\]\s*\[([^\]]+)\]\s*(.*)$/iu.exec(summary);
+  const formatted = /^\[(?:director|hq|sup|supervisor|lead|peer|lens)\]\s*\[([^\]]+)\]\s*(.*)$/iu.exec(
+    summary,
+  );
   let name = projectName(formatted?.[1] ?? project);
   if (formatted) summary = formatted[2];
   else {
     summary = summary.replace(
-      /^(?:\[(?:hq|sup|supervisor|lead|peer|lens)\]|(?:hq|supervisor|lead|peer|lens)\s*[·|:–-])\s*/iu,
+      /^(?:\[(?:director|hq|sup|supervisor|lead|peer|lens)\]|(?:director|hq|supervisor|lead|peer|lens)\s*[·|:–-])\s*/iu,
       "",
     );
     const candidates = [...new Set([name, ...knownProjects.map(projectName)])].sort(
@@ -102,7 +105,7 @@ export function agentTitle(project: string, role: RoleName, task = "", knownProj
       summary = summary
         .slice(match.length)
         .replace(/^[\s·|:–-]+/u, "")
-        .replace(/^(?:HQ|Supervisor|Lead|Peer|Lens)(?:\s*[·|:–-]\s*|$)/iu, "");
+        .replace(/^(?:Director|HQ|Supervisor|Lead|Peer|Lens)(?:\s*[·|:–-]\s*|$)/iu, "");
     }
   }
   const named = namedWorkspace(project);
@@ -116,7 +119,7 @@ export function agentTitle(project: string, role: RoleName, task = "", knownProj
 
 /** Paseo requires a title on create_agent; only the roles that create agents are told how to name them. */
 export function namingInstruction(role: RoleName): string {
-  if (role !== "hq" && role !== "lead") return "";
+  if (role !== "director" && role !== "hq" && role !== "lead") return "";
   return "Title each agent you create with its purpose, a few words in the Human's language; Alliance adds the role and the workspace name.";
 }
 

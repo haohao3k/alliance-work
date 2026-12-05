@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDirectorRole } from "../shared/contracts";
 import { economicalModelOf } from "../shared/model-rules.mjs";
 import { accountScoped, accountsOf, apartFromLimit, harnessOf, responsibleOwner } from "../shared/operations";
 import { claudeAccountsState } from "./claude-accounts.mjs";
@@ -57,7 +58,7 @@ export function quotaNoticeKey(member: MemberRecord, store?: RoomStore) {
 export function quotaContacts(store: RoomStore, reporter: MemberRecord) {
   const result = store
     .members(reporter.roomId)
-    .filter((m) => m.role === "hq")
+    .filter((m) => isDirectorRole(m.role))
     .map((m) => m.id);
   const seen = new Set([reporter.id]);
   let owner = responsibleOwner(reporter);
@@ -66,6 +67,9 @@ export function quotaContacts(store: RoomStore, reporter: MemberRecord) {
     seen.add(owner);
     const member = store.member(owner);
     owner = member ? responsibleOwner(member) : null;
+  }
+  for (const m of store.members()) {
+    if (!m.archivedAt && isDirectorRole(m.role)) result.push(m.id);
   }
   return [...new Set(result)].filter((id) => id !== reporter.id);
 }

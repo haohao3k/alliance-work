@@ -1,6 +1,6 @@
 /** Display recorded decision provenance; never infer a reviewer model from a target or live session. */
 const text = (value) => (typeof value === "string" && value.trim() ? value.trim() : null);
-const roles = ["hq", "supervisor", "lead", "peer", "lens"];
+const roles = ["director", "hq", "supervisor", "lead", "peer", "lens"];
 const harnesses = ["codex", "claude", "pi", "devin", "agy"];
 
 /**

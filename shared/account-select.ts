@@ -301,9 +301,11 @@ export function bindingFor(
   role: string | undefined,
 ): Binding | null {
   const live = config.bindings.filter((b) => b.harness === harness && b.accounts.length);
+  const alias = role === "director" ? "hq" : role === "hq" ? "director" : undefined;
   return (
     (roomId ? live.find((b) => b.scope.kind === "room" && b.scope.id === roomId) : undefined) ??
     (role ? live.find((b) => b.scope.kind === "role" && b.scope.role === role) : undefined) ??
+    (alias ? live.find((b) => b.scope.kind === "role" && b.scope.role === alias) : undefined) ??
     live.find((b) => b.scope.kind === "host") ??
     null
   );

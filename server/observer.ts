@@ -26,7 +26,7 @@ export type LaneAnomalyKind =
   | "approval_timeout";
 
 const OBSERVER_RULES =
-  "Lane anomaly / semantic-drift digest for the room Supervisor (Safe Workflow Maintainer — information, not a product task). You do not own or decide product work. Compare actual diffs/activity against the brief's Constraints & Outcome, advise the responsible owner once via `alliance-work tell` on verified drift or failures, escalate repeats to HQ, and turn confirmed drift lessons into durable rules in `.alliance/lessons.md` or reversible workflow PRs.";
+  "Lane anomaly / semantic-drift digest for the room Supervisor (read-only Safe Workflow Maintainer — information, not a product task). You do not own or decide product work and never steer Lead/Peer/Lens directly. Compare actual diffs/activity and the Radar ledger against the brief's Constraints & Outcome, report verified drift or failures to the Director via `alliance-work tell`, and turn confirmed drift lessons into durable rules in `.alliance/lessons.md` or reversible workflow PRs.";
 
 const sha = (text: string) => createHash("sha256").update(text).digest("hex");
 const digestRef = (topic: string, observerId: string) => sha(`${topic}:${observerId}`).slice(0, 8);

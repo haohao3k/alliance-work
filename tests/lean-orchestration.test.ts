@@ -128,7 +128,7 @@ function fakePaseo(agents: Record<string, any>) {
   return { api, sent, denied, timelineCards, emitStream, listeners };
 }
 
-test("SLP 3-layer prompts fit budgets, persist anti-patterns & Demonthorn rules without leaking to Peer/Lens", async () => {
+test("SLP 3-layer prompts fit budgets, persist anti-patterns & workflow-safety rules without leaking to Peer/Lens", async () => {
   const read = (rel: string) => readFile(join(projectRoot, rel), "utf8");
   const [ownership, laws, operating, ownerDuties, routing, friction] = await Promise.all([
     read("room/policies/agent-ownership.md"),
@@ -162,13 +162,13 @@ test("SLP 3-layer prompts fit budgets, persist anti-patterns & Demonthorn rules 
     }
   }
 
-  // Demonthorn #2: Safe Workflow Maintainer Supervisor (0% product code, green-sprint audit, isolated PRs)
+  // Workflow safety #2: Safe Workflow Maintainer Supervisor (0% product code, green-sprint audit, isolated PRs)
   const supervisor = await read("room/roles/supervisor.md");
   assert.match(supervisor, /0% product business logic/i);
   assert.match(supervisor, /green-sprint audits/i);
   assert.match(supervisor, /isolated branch\/worktree/i);
 
-  // Demonthorn #1 + Retrospective pruning in alliance-friction
+  // Workflow safety #1 + Retrospective pruning in alliance-friction
   assert.doesNotMatch(friction, /one write owner per checkout\/files/i);
   assert.match(friction, /isolated git worktrees may legitimately edit overlapping files/i);
   assert.match(friction, /keep.*simplify.*remove/i);

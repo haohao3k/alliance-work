@@ -57,6 +57,23 @@ interface TrackedTurn {
   anomalyDetail: string | null;
 }
 
+export interface LiveActivityAnomalyEvent {
+  agentId: string;
+  roomId: string;
+  role: MemberRecord["role"];
+  turnId: string;
+  kind: LiveAnomalyKind | "drift-milestone";
+  detail: string;
+  filePath?: string | null;
+  toolName?: string | null;
+  consecutiveFailures?: number;
+  sameFailureStreak?: number;
+  silenceMs?: number;
+  modifiedFiles?: readonly string[];
+  toolCalls?: number;
+  at: number;
+}
+
 export interface ActivityMonitorOptions {
   silentHangMs?: number;
   toolLoopFailures?: number;
@@ -64,6 +81,7 @@ export interface ActivityMonitorOptions {
   driftEditFilesThreshold?: number;
   driftToolCallsThreshold?: number;
   driftHandbackFilesThreshold?: number;
+  onAnomaly?: (event: LiveActivityAnomalyEvent) => void;
 }
 
 type LiveAgent = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"];
@@ -139,6 +157,7 @@ export class NativeActivityMonitor {
   private readonly driftEditFilesThreshold: number;
   private readonly driftToolCallsThreshold: number;
   private readonly driftHandbackFilesThreshold: number;
+  private readonly onAnomaly?: (event: LiveActivityAnomalyEvent) => void;
   private readonly subscriptions = new Map<string, PaseoAgentTimelineSubscription>();
   private readonly turns = new Map<string, TrackedTurn>();
   private stopped = false;
@@ -154,6 +173,7 @@ export class NativeActivityMonitor {
     this.driftEditFilesThreshold = options?.driftEditFilesThreshold ?? DRIFT_EDIT_FILES_THRESHOLD;
     this.driftToolCallsThreshold = options?.driftToolCallsThreshold ?? DRIFT_TOOL_CALLS_THRESHOLD;
     this.driftHandbackFilesThreshold = options?.driftHandbackFilesThreshold ?? DRIFT_HANDBACK_FILES_THRESHOLD;
+    this.onAnomaly = options?.onAnomaly;
   }
 
   /** Reset live tracking when a member begins a new turn. */
@@ -267,6 +287,17 @@ export class NativeActivityMonitor {
         since: now,
       });
       enqueueObserverAnomaly(this.store, member, { kind: "silent_hang", topic: key, what: detail }, now);
+      this.onAnomaly?.({
+        agentId,
+        roomId: member.roomId,
+        role: member.role,
+        turnId: tracked.turnId,
+        kind: "silent-hang",
+        detail,
+        toolName: tracked.lastTool,
+        silenceMs,
+        at: now,
+      });
     }
   }
 
@@ -473,6 +504,18 @@ export class NativeActivityMonitor {
       since: at,
     });
     enqueueObserverAnomaly(this.store, member, { kind: "tool_loop", topic: key, what: detail }, at);
+    this.onAnomaly?.({
+      agentId,
+      roomId: member.roomId,
+      role: member.role,
+      turnId: tracked.turnId,
+      kind: "tool-loop",
+      detail,
+      toolName: item.name,
+      consecutiveFailures: tracked.consecutiveFailures,
+      sameFailureStreak: tracked.sameFailureStreak,
+      at,
+    });
 
     // If no healthy room Supervisor exists and this Peer has an accountable Lead, notify the Lead once (never HQ).
     if (member.role === "peer" && selectObservers(this.store, member, at).length === 0) {
@@ -514,6 +557,16 @@ export class NativeActivityMonitor {
       since: at,
     });
     enqueueObserverAnomaly(this.store, member, { kind: "scope_drift", topic: key, what: detail }, at);
+    this.onAnomaly?.({
+      agentId,
+      roomId: member.roomId,
+      role: member.role,
+      turnId: tracked.turnId,
+      kind: "scope-drift",
+      detail,
+      filePath,
+      at,
+    });
   }
 
   private raiseDriftCheckpoint(agentId: string, member: MemberRecord, tracked: TrackedTurn, at: number) {
@@ -524,5 +577,16 @@ export class NativeActivityMonitor {
     const sample = [...tracked.modifiedFiles].slice(0, 6).join(", ");
     const what = `${member.role} ${agentId} reached an active work milestone (${tracked.modifiedFiles.size} files edited, ${tracked.toolCalls} tool calls${sample ? `; sample: ${sample}` : ""}) in turn ${tracked.turnId}. Audit against the brief's Constraints & Outcome for semantic drift, advise once via \`alliance-work tell\` if drifting, and capture durable workflow improvements in \`.alliance/lessons.md\`.`;
     enqueueObserverAnomaly(this.store, member, { kind: "drift_check", topic: key, what }, at);
+    this.onAnomaly?.({
+      agentId,
+      roomId: member.roomId,
+      role: member.role,
+      turnId: tracked.turnId,
+      kind: "drift-milestone",
+      detail: what,
+      modifiedFiles: [...tracked.modifiedFiles],
+      toolCalls: tracked.toolCalls,
+      at,
+    });
   }
 }

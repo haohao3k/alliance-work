@@ -1,14 +1,30 @@
 # Alliance Work — Hướng dẫn quy trình làm việc
 
-Mở project bằng giao diện native của Paseo, chọn profile **Alliance HQ / Supervisor / Lead / Peer / Lens**, rồi giao việc trực tiếp trong chat.
+Mở project bằng giao diện native của Paseo, chọn profile **Alliance Director** (hoặc alias cũ **HQ**), **Supervisor / Lead / Peer / Lens**, rồi giao việc trực tiếp trong chat.
 
-## Mở 1 HQ quản lý nhiều project (`~/alliance-workspace`)
+## Mô hình phân cấp & mở 1 Director duy nhất (`~/.alliance-work` & `~/alliance-workspace`)
 
-Nếu bạn muốn **chỉ nói chuyện với 1 HQ duy nhất** để điều phối toàn bộ các repo trên máy:
+Mô hình chuẩn của Alliance Work là:
+**`Human <-> Director (~/.alliance-work) -> Lead (1 per repo) -> Peer/Lens (in worktree)`**.
 
-1. Mở Paseo UI → bấm **Add project** → trỏ đúng vào thư mục **`~/alliance-workspace`** (do installer tự tạo sẵn cùng `AGENTS.md`, `PROJECTS.md`, `notes/`, `reports/`).
-2. Cập nhật bảng **`PROJECTS.md`** (tên project → đường dẫn repo trên máy), hoặc bảo chính HQ quét thư mục code của bạn để cập nhật.
-3. Tạo **1 agent HQ duy nhất** trong project đó (ví dụ `alliance-claude-hq`, `alliance-codex-hq` hoặc `alliance-agy-hq`, effort **`high`**) và giao mọi đầu việc tại đây. HQ sẽ không code trong `~/alliance-workspace`, mà tự gọi `create_workspace(isolation: "local", path: "<repo>")` để mở Lead/Peer/Lens đúng vào từng repo đích và báo kết quả tập trung lại cho bạn.
+- **Singleton Director & Lead:** toàn cục chỉ được tồn tại **duy nhất 1 Director** (hoặc alias `hq`
+  cũ) đang sống, và mỗi repo/subproject chỉ có **tối đa 1 Lead** đang sống. Cổng tạo agent
+  (`server/role-gate.ts`) tự chặn mở trùng và báo rõ ID đang hoạt động để tái dùng hoặc archive.
+  Các room/store/provider `alliance-<harness>-hq` cũ vẫn tương thích ngược hoàn toàn như alias của
+  `director`.
+- **Hợp đồng giao tiếp với Human (chống báo cáo dài dòng):** mọi báo cáo từ Director (và HQ cũ) gửi
+  cho Human **tối đa 10 dòng**, chỉ trả lời đúng **3 câu hỏi lõi**: (1) **Status** (`Done` /
+  `Blocked` / `In Progress`), (2) **Kết quả verify** (test pass/fail, chỉ số đo được), và
+  (3) **Quyết định / hành động cần Human** (nếu có). **Cấm** đổ raw hash (`commit hash`, `AST ID`,
+  telemetry ID, SHA-1/SHA-256) trừ khi Human yêu cầu `--verbose` hoặc lệnh debug, và **cấm** cosplay
+  giải trình dài dòng. Mọi diff, hash và log chi tiết ghi vào `~/.alliance-work/reports/<report>.md`
+  và chỉ gửi đường dẫn ngắn cho Human.
+
+Để điều phối toàn bộ repo trên máy qua **1 Director duy nhất**:
+
+1. Mở Paseo UI → bấm **Add project** → trỏ vào **`~/alliance-workspace`** (do installer tạo sẵn cùng `AGENTS.md`, `PROJECTS.md`, `notes/`, `reports/`).
+2. Cập nhật bảng **`PROJECTS.md`** (tên project → đường dẫn repo trên máy), hoặc bảo Director quét thư mục code của bạn để cập nhật.
+3. Tạo **1 agent Director duy nhất** (ví dụ `alliance-claude-director`, `alliance-codex-director` hoặc `alliance-agy-director`, effort **`high`**; các profile `alliance-*-hq` cũ vẫn dùng được như alias). Director không code trực tiếp trong `~/alliance-workspace`, mà tự gọi `create_workspace(isolation: "local", path: "<repo>")` để mở/tái dùng **1 Lead** cho từng repo đích (hoặc 1 Peer/Lens cho việc gọn) và tổng hợp ngắn gọn về cho bạn.
 
 Trên macOS, sau khi [bật Devin ACP và đăng nhập theo role](operations.md#devin-acp-on-macos),
 Lead có thể giao việc cho `alliance-devin-peer` giống các harness khác trong cùng room.
@@ -35,14 +51,14 @@ Agent ở trạng thái `idle` chỉ có nghĩa là không đang chạy lượt 
 việc đã được nghiệm thu. Assignment, evidence và biên bản quyết định lưu dưới
 `~/.alliance-work/rooms/<room-id>/`.
 
-## Phân vai, kiến trúc SLP 3 tầng & 2 nguyên tắc Demonthorn
+## Phân vai, kiến trúc SLP 3 tầng & 2 nguyên tắc bảo toàn workflow
 
-Mỗi role nhận prompt biên dịch 3 tầng theo `shared/slp.mjs` với ngân sách từ cứng (`hq`/`lead` ≤
-2200, `supervisor` ≤ 1950, `peer` ≤ 1200, `lens` ≤ 1000) và **không rò rỉ ngữ cảnh**:
+Mỗi role nhận prompt biên dịch 3 tầng theo `shared/slp.mjs` với ngân sách từ cứng (`director`/`hq`
+≤ 2400, `lead` ≤ 2300, `supervisor` ≤ 2100, `peer` ≤ 1200, `lens` ≤ 1000) và **không rò rỉ ngữ cảnh**:
 
-- **Tầng 1 (cả 5 role):** `agent-ownership.md` + [12 luật kỹ thuật lõi](../room/policies/engineering-laws.md).
+- **Tầng 1 (mọi role):** `agent-ownership.md` + [12 luật kỹ thuật lõi](../room/policies/engineering-laws.md).
 - **Tầng 2 (trừ Lens):** `operating-contract.md`.
-- **Tầng 3 (chỉ HQ, Lead, Supervisor — không nạp vào Peer/Lens):** `owner-duties.md`, mang sẵn
+- **Tầng 3 (chỉ Director/HQ, Lead, Supervisor — không nạp vào Peer/Lens):** `owner-duties.md`, mang sẵn
   **8 anti-pattern lập kế hoạch & thực thi**, luật **chống thiên vị** (viết brief/phương án ở ngôi
   thứ nhất, không trích uy quyền hay tên model), **kiểm chứng 2 trục** (đúng hợp đồng + sạch kiến
   trúc, đồng thời đo lợi ích người dùng trước/sau tách biệt với unit test), và kỷ luật review từ
@@ -51,14 +67,14 @@ Mỗi role nhận prompt biên dịch 3 tầng theo `shared/slp.mjs` với ngân
 
 Chi tiết vai trò và cổng tạo agent xem ở [Roles, SLP prompts and creation gates](operations.md#roles-slp-prompts-and-creation-gates):
 
-- **HQ:** đầu mối của Human cho một project hoặc nhiều repo trong `~/alliance-workspace`. Làm rõ
-  mục tiêu, giữ **bảng yêu cầu** (`requirement -> owner -> evidence/status`) từ đầu đến khi đóng,
-  tạo trực tiếp Peer/Lens cho việc gọn hoặc mở một **Lead** (và tùy chọn một **Supervisor**) trong
-  repo đích. HQ không tự code (trừ ngoại lệ Human giao rõ), nghiệm thu sản phẩm và duyệt PR sửa
-  workflow của Supervisor.
-- **Lead:** owner kỹ thuật duy nhất của repo. Chia lane theo **domain và kết quả**, viết brief
-  (`alliance-write-brief`), tích hợp worktree, nghiệm thu kỹ thuật cho Peer/Lens và nghiệm thu
-  tổng hợp trước khi báo HQ. Tái dùng Lead sẵn có thay vì mở Lead mới.
+- **Director (alias cũ `HQ`):** đầu mối duy nhất toàn cục của Human tại `~/.alliance-work` /
+  `~/alliance-workspace`. Làm rõ mục tiêu, giữ **bảng yêu cầu** (`requirement -> owner ->
+  evidence/status`), mở/tái dùng **tối đa 1 Lead/repo** (hoặc Peer/Lens cho việc gọn), nghiệm thu
+  sản phẩm, xử lý thẻ cảnh báo Radar `FAIL` và trả lời Human theo **Hợp đồng giao tiếp ≤ 10 dòng**
+  (đẩy log/diff/hash vào `~/.alliance-work/reports/<report>.md`).
+- **Lead:** owner kỹ thuật **duy nhất của từng repo** (singleton theo repo). Chia lane theo
+  **domain và kết quả**, viết brief (`alliance-write-brief`), quản lý git worktree/Peer/Lens, tích
+  hợp và nghiệm thu kỹ thuật trước khi báo gọn lên Director.
 - **Peer (Worktree, không rào file):** thực thi một kết quả độc lập. **Tuyệt đối không rào file**
   ("chỉ được sửa file X/Y" để né conflict): một Peer có thể dùng chung checkout với Lead, còn từ 2
   writer song song trở lên bắt buộc tách Git worktree bằng `create_workspace`
@@ -67,19 +83,20 @@ Chi tiết vai trò và cổng tạo agent xem ở [Roles, SLP prompts and creat
   xử lý merge conflict lúc tích hợp**.
 - **Lens:** phản biện độc lập với ngữ cảnh sạch (mặc định chỉ đọc, không nạp `operating-contract`,
   `owner-duties` hay `lessons.md`, không gắn Paseo MCP).
-- **Supervisor (Safe Workflow Maintainer — 0% business logic sản phẩm):** vai tùy chọn, tạo **0
-  agent**, không sửa code sản phẩm và không quyết định nghiệm thu. Supervisor làm 3 việc:
-  1. **Audit khi có anomaly** từ Watcher/Observer (rework ≥ 3 vòng, stall, deadlock, compact ≥ 2
-     lần, quota/sign-in hold, tụt effort, va chạm cùng checkout).
-  2. **Audit cả sprint chạy xanh** khi Human hoặc HQ yêu cầu sau sprint, dùng `alliance-friction`
-     để bắt điểm mù âm thầm (shim do rào file `SHIM_FENCE`, bỏ sót test/docs liên tầng, pass hình
-     thức `PROXY`, quy trình rườm rà) và gắn nhãn hồi cứu **`keep` / `simplify` / `remove`** cho
-     từng cơ chế vận hành.
+- **Supervisor (Safe Workflow Maintainer chỉ đọc, gọi theo yêu cầu — 0% business logic sản phẩm):**
+  **không bao giờ tự spawn** (giám sát 24/7 đã chạy sẵn trong Radar plugin của daemon), tạo **0
+  agent**, bị khóa về **15 tool Paseo chỉ đọc** (không `send_agent_prompt`), và **tuyệt đối không
+  steer** Lead/Peer/Lens. Chỉ mở theo yêu cầu sau sprint hoặc khi cần điều tra sâu sổ Radar:
+  1. **Đọc sổ Radar (`rooms/<id>/radar/events.jsonl`)** cùng log/brief/diff/verify qua
+     `alliance-room-radar`, `alliance-decision-radar` và `alliance-friction`.
+  2. **Audit cả sprint chạy xanh** khi Human hoặc Director yêu cầu để bắt điểm mù âm thầm
+     (`SHIM_FENCE`, bỏ sót test/docs liên tầng, pass hình thức `PROXY`, quy trình rườm rà) và gắn
+     nhãn hồi cứu **`keep` / `simplify` / `remove`**, chỉ báo cáo có cấu trúc lên **Director** (im
+     lặng nếu sạch).
   3. **Ghi bài học & chuẩn bị PR workflow an toàn:** ghi bài học bền vào `<repo>/.alliance/lessons.md`
-     (và bẫy xuyên repo vào `<home>/lessons.md`; HQ nạp tối đa 300 từ, Lead/Peer/Supervisor 600
-     từ, Lens không nạp), đồng thời chuẩn bị patch nâng cấp `.alliance/skills`, prompt hoặc công cụ
-     điều phối trên **nhánh/worktree tách riêng** (có thể revert) để Human hoặc HQ duyệt trước khi
-     merge/reload.
+     (và bẫy xuyên repo vào `<home>/lessons.md`; Director/HQ nạp tối đa 300 từ, Lead/Peer/Supervisor
+     600 từ, Lens không nạp), đồng thời chuẩn bị patch nâng cấp `.alliance/skills`, prompt hoặc công
+     cụ điều phối trên **nhánh/worktree tách riêng** để Human/Director duyệt trước khi merge/reload.
 
 ## Phối hợp, bàn giao và giám sát native 0-token khi AFK
 
@@ -99,15 +116,24 @@ alliance-work handback [--agent ID] --phase active|review|blocked|waiting|archiv
 - **`handback`:** sau khi lưu artifact và chạy `verify`, member ghi
   `alliance-work handback --phase review --reason TEXT` (hoặc `--phase blocked` nếu kẹt quyết định/quyền
   bên ngoài) rồi kết thúc lượt — không cần gửi thêm prompt bàn giao riêng.
-- **Theo dõi Paseo-native 0-token & giám sát semantic drift cho Supervisor:**
-  - Plugin tự subscribe `timeline.subscribe` khi `lead`/`peer`/`lens` đang chạy (**0 token LLM** khi
-    chạy bình thường): bắt tức thì **silent hang** (≥ 15 phút không có event mới), **tool failure loop**
-    (≥ 4 lỗi liên tiếp hoặc 3 lỗi giống nhau), và **scope drift** (Peer/Lens sửa file ngoài workspace/artifacts/tmp).
-  - Các mốc công việc lớn (`drift_check`: sửa nhiều file/nhiều tool call trong lượt) và bất thường được
-    gom digest gửi cho **Supervisor** rảnh để soi **semantic drift** so với brief/Constraints, góp ý 1
-    lần qua `tell` và đúc rút thành bài học bền vào `.alliance/lessons.md` hoặc PR tối ưu workflow.
-  - **HQ không bao giờ bị đánh thức theo đồng hồ** — chỉ nhận thẻ cảnh báo `alliance-alert` 0-token
-    trên timeline và chỉ thức khi Lead/Peer xong (`notifyOnFinish`) hoặc có escalation thật.
+- **Radar Plugin nhúng trực tiếp 24/7 (PA1 Stateless 1-Shot Judge & Soft Accept Gate):**
+  - Chạy trực tiếp trong daemon plugin Paseo cho **100% room** mà không cần tự spawn Supervisor hay
+    dùng timer polling (chi tiết ở [Plugin Radar engine and Soft Accept Gate](operations.md#plugin-radar-engine-and-soft-accept-gate)).
+  - **Tầng 1 (0 token):** cảm biến tất định gắn vào `NativeActivityMonitor` (`timeline.subscribe`) và
+    **4 hook native**: (1) **`brief`** (`agent.turn.before` lượt 1 → 5 check `room-radar:brief`),
+    (2) **`scan`** (bất thường `silent-hang`, `tool-loop`, `scope-drift` hoặc mốc `drift_check` → 9
+    check `room-radar:scan`), (3) **`handback` + `diff`** (`handback --phase review` +
+    `agent.turn.after` của worker lẫn Director/HQ → 6 check `room-radar:handback` + 11 check
+    `decision-radar:diff`), và (4) **Soft Accept Gate** (`accept --dry-run` / `accept` hiển thị
+    `radarWarnings` cảnh báo mềm, **không hard-block** `accept`).
+  - **Tầng 2 (1-shot judge JSON không trạng thái):** đánh giá đủ **20 check Room-Radar (15+5)** và
+    **11 check Decision-Radar (8+3 `DIFF_CODE`)** theo tier `radar` trong `routing.json` (tự hạ về
+    tầng 1 nếu offline).
+  - **2 bất biến khóa bằng code & sổ JSONL:** **`evidence_bound_verdict`** (mọi `FAIL` thiếu bằng
+    chứng gốc tự hạ xuống `UNVERIFIED_RISK`) và **`signal_only_escalation`** (`PASS` im lặng hoàn
+    toàn; `FAIL` gắn thẻ `alliance-alert` 0-token lên timeline Director/HQ để cả Human thấy ngay,
+    **tuyệt đối không steer** Lead/Peer/Lens). Mọi lượt soi ghi vào
+    `~/.alliance-work/rooms/<id>/radar/events.jsonl`.
 
 ### Watcher & Observer tất định
 
@@ -144,10 +170,11 @@ alliance-work close --agent ID[,ID...] --reason 'Đã thay bằng lane mới'
   tích), khóa chặt checkout, `HEAD`/`--base`, file tracked/untracked, `--input`, `--artifact` và
   `--unverified` vào report nằm ngoài thư mục code. Code đổi trong lúc chạy sẽ trả `STALE`.
 - `accept` kiểm tra đúng report `verify` in ra, tự nhận diện Git worktree cùng repository (giữ nguyên
-  checkout và `HEAD` SHA), hỗ trợ `--dry-run` để kiểm toàn bộ blocker trước khi ghi, và
-  `--analysis-root` cho bundle phân tích ngoài Git. Peer/Lens/Supervisor đóng bằng technical accept;
-  Lead/HQ yêu cầu product accept (`--product JOURNEY.json` với `runtime` report) hoặc quyết định từ
-  Human ([chi tiết](operations.md#closing-work-by-decision), [product acceptance](operations.md#product-acceptance)).
+  checkout và `HEAD` SHA), hỗ trợ `--dry-run` để kiểm toàn bộ blocker cùng cảnh báo mềm
+  `radarWarnings` từ Radar (Soft Accept Gate — không hard-block `accept`), và `--analysis-root` cho
+  bundle phân tích ngoài Git. Peer/Lens/Supervisor đóng bằng technical accept; Lead/Director (hoặc HQ
+  cũ) yêu cầu product accept (`--product JOURNEY.json` với `runtime` report) hoặc quyết định từ Human
+  ([chi tiết](operations.md#closing-work-by-decision), [product acceptance](operations.md#product-acceptance)).
 - `reject --rework TEXT` vừa ghi reject vừa gửi yêu cầu làm lại qua `tell` trong một bước; bỏ
   `--rework` sẽ in cảnh báo rõ để tránh bỏ quên child ở trạng thái idle (thêm `--park` nếu cố ý để
   chờ). Chạm 3 lần reject sẽ gửi anomaly cho Supervisor.
@@ -193,16 +220,16 @@ native `agy acp`, chỉ cho phép Gemini và chọn effort ngay trong model ID).
 trong `<alliance-home>/routing.json` (install tạo sẵn từ `room/routing.json` nếu chưa có, update
 không ghi đè), gồm chuỗi fallback theo capability tier (`orchestrate`, `code-standard`, `code-hard`,
 `review-correctness`, `review-architecture`, `review-challenge` tự ép 2 họ model khác nhau,
-`mechanical`):
+`radar`, `mechanical`):
 
-- **Lọc sống & né quota:** HQ/Lead chỉ nhận bảng route đã lọc theo harness đang cài, catalog sống
+- **Lọc sống & né quota:** Director/HQ và Lead chỉ nhận bảng route đã lọc theo harness đang cài, catalog sống
   và trạng thái quota; chạy `alliance-work route resolve --tier TIER [--role ROLE]` để lấy exact
   `provider/model` + `effort` ngay khi quota đổi giữa phiên.
 - **Kiểm tra lệch & chỉnh UI:** chạy `alliance-work models show`, `alliance-work models doctor`,
   hoặc mở **Alliance Work → Model routing** để sửa chuỗi fallback và xem trước kết quả sống.
 - Bỏ model thì ưu tiên danh sách `economical` trong `routing.json` (fallback sang `economicalModel`);
-  bỏ effort thì **HQ**, **Lead** và **Lens** mặc định `high` khi model hỗ trợ (hạ HQ/Lead xuống dưới
-  `high` sẽ hiện cảnh báo ở `status`, Rooms UI và Observer). Xem [chi tiết](operations.md#model-and-effort-choice)
+  bỏ effort thì **Director**, **HQ**, **Lead** và **Lens** mặc định `high` khi model hỗ trợ (hạ
+  Director/HQ/Lead xuống dưới `high` sẽ hiện cảnh báo ở `status`, Rooms UI và Observer). Xem [chi tiết](operations.md#model-and-effort-choice)
   và [cài đặt AGY](operations.md#agy-antigravity).
 
 ## HQ nhiều host
@@ -230,9 +257,9 @@ bao giờ restart daemon đang chạy). Trên máy đang bận, dùng `--wait-id
 ## Skill theo project, Accounts & Pools và MCP
 
 - **Skill theo project (`.alliance/skills.json`):** đăng ký các thư mục `.agents/skills/<name>` và
-  (tùy chọn) `disabledBundled` trong `.alliance/skills.json` của repo/worktree. Năm playbook đi kèm
+  (tùy chọn) `disabledBundled` trong `.alliance/skills.json` của repo/worktree. Bảy playbook đi kèm
   trong `room/skills.json`: `alliance-test-audit`, `alliance-blast-radius`, `alliance-write-brief`,
-  `alliance-lens` và `alliance-friction`. Session mới của Codex, Claude và Pi tự nạp đúng selection;
+  `alliance-lens`, `alliance-friction`, `alliance-room-radar` và `alliance-decision-radar`. Session mới của Codex, Claude và Pi tự nạp đúng selection;
   không nhập cấu hình từ daily profile ([chi tiết](operations.md#managing-project-skills)).
 - **Account, pool và binding:** mở **Alliance Work → Accounts & Pools** trên từng host Paseo để
   xem usage Claude/Codex, lập pool theo model và gắn binding theo host/role/room. Mọi thao tác sửa

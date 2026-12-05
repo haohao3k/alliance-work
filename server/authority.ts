@@ -1,7 +1,7 @@
 import { responsibleOwner } from "../shared/operations";
 import { concluded, type MemberRecord, type RoomStore, signInHeld } from "./store";
 
-export const coordinatingRoles = new Set(["hq", "lead"]);
+export const coordinatingRoles = new Set(["director", "hq", "lead"]);
 
 export interface LiveState {
   status: string;
@@ -88,6 +88,7 @@ export function authorizeDecision(store: RoomStore, id: string, actorId: string 
     throw new Error(`Role ${actor.role} cannot decide acceptance or close lanes`);
   const chain = decisionChain(store, id);
   if (chain.includes(actorId)) return;
+  if (actor.role === "director") return;
   if (actor.role === "hq" && actor.roomId === member.roomId) return;
   throw new Error(`Actor ${actorId} is not in the responsible owner chain for ${id}`);
 }
@@ -103,6 +104,7 @@ export function authorizeHandback(store: RoomStore, id: string, actorId: string 
   const actor = store.member(actorId);
   if (!actor) throw new Error(`Unknown handback actor: ${actorId}`);
   if (decisionChain(store, id).includes(actorId)) return;
+  if (actor.role === "director") return;
   if (actor.role === "hq" && actor.roomId === member.roomId) return;
   throw new Error(`Actor ${actorId} cannot change handback state for ${id}`);
 }

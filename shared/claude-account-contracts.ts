@@ -44,7 +44,7 @@ export const claudeAccountsRead = defineRpc({
 export const claudeAccountsSelect = defineRpc({
   name: "claude.accounts.select",
   input: z.object({
-    role: z.enum(["default", "hq", "supervisor", "lead", "peer", "lens"]),
+    role: z.enum(["default", "director", "hq", "supervisor", "lead", "peer", "lens"]),
     account: z.union([z.literal("inherit"), ClaudeSelection]),
     revision: z.string(),
     /** The Human's grant (see account-gate-contracts): a selection is a binding, and bindings are Human-only. */

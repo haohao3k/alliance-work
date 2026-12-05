@@ -38,29 +38,46 @@ const owner = [
   "send_agent_prompt",
 ];
 // Human decision 2026-11-18: a Peer only reaches its owner, a Lens has no Paseo tools, nobody renames.
-// 2026-11-19: HQ opens worktrees too, because a hand-made worktree becomes a separate Paseo project.
+// 2026-11-19: Director/HQ opens worktrees too, because a hand-made worktree becomes a separate Paseo project.
+// v0.3.2: Supervisor is strictly read-only observability (15 read-only Paseo tools, zero send/create/mutate).
+const supervisorReadOnly = [
+  "capture_terminal",
+  "get_agent_activity",
+  "get_agent_status",
+  "inspect_schedule",
+  "list_agents",
+  "list_hosts",
+  "list_models",
+  "list_pending_permissions",
+  "list_profiles",
+  "list_providers",
+  "list_schedules",
+  "list_terminals",
+  "list_workspace_scripts",
+  "list_workspaces",
+  "schedule_logs",
+];
 const locked: Record<string, string[]> = {
+  director: owner,
   hq: owner,
-  supervisor: ["get_agent_activity", "get_agent_status", "list_agents", "send_agent_prompt"],
+  supervisor: supervisorReadOnly,
   lead: owner,
   peer: ["send_agent_prompt"],
   lens: [],
 };
 
-const owners = ["hq", "lead"];
+const owners = ["director", "hq", "lead"];
 
 const bypass = [
   "create_schedule",
   "create_heartbeat",
   "run_schedule_once",
-  "list_pending_permissions",
   "set_agent_mode",
   "kill_agent",
   "create_terminal",
   "send_terminal_keys",
   "start_workspace_script",
   "archive_workspace",
-  "list_hosts",
   "browser_evaluate",
 ];
 

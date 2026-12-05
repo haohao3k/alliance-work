@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { commandClient } from "./command-client.mjs";
-import { bootstrapHqWorkspace, hqWorkspacePath } from "./hq-workspace.mjs";
+import { bootstrapHqWorkspace, ensureReportsDir, hqWorkspacePath } from "./hq-workspace.mjs";
 import {
   ACTIVATION_SETTLE_MS,
   instanceState,
@@ -20,7 +20,7 @@ import { atomicWrite, loadManifest, projectRoot } from "./profiles.mjs";
  * pointing at another Alliance home or outside this installation's release roots.
  */
 export function ownedLegacyAgyCommand(id, command, { home, root, previousRoot }) {
-  if (!/^alliance-agy-(hq|supervisor|lead|peer|lens)$/.test(id)) return false;
+  if (!/^alliance-agy-(director|hq|supervisor|lead|peer|lens)$/.test(id)) return false;
   if (!Array.isArray(command) || command.length !== 4) return false;
   const resolvedHome = resolve(home);
   if (command[2] !== resolvedHome || command[3] !== id.slice("alliance-".length)) return false;
@@ -83,7 +83,7 @@ export async function install({ home, paseoHome, port = 6771, root = projectRoot
   const existing = config.agents?.providers ?? {};
   // Removing an optional Devin or AGY pin withdraws only aliases created by this installation.
   for (const [id, entry] of Object.entries(existing)) {
-    if (providers[id] || !/^alliance-(devin|agy)-(hq|supervisor|lead|peer|lens)$/.test(id)) continue;
+    if (providers[id] || !/^alliance-(devin|agy)-(director|hq|supervisor|lead|peer|lens)$/.test(id)) continue;
     const owned =
       [previousRoot, root].some(
         (base) =>
@@ -119,6 +119,7 @@ export async function install({ home, paseoHome, port = 6771, root = projectRoot
   config.daemon = { ...config.daemon, mcp: { ...config.daemon?.mcp, enabled: true, injectIntoAgents: true } };
   if (installed) config.plugins["alliance-work"] = { ...installed, path: root };
   await bootstrapHqWorkspace(hqWorkspacePath(home), root);
+  await ensureReportsDir(home);
   await atomicWrite(ownerPath, JSON.stringify({ allianceHome: home, root }) + "\n");
   await atomicWrite(path, JSON.stringify(config, null, 2) + "\n");
   // Native start is idempotent. Source/config updates use hot reload, never daemon restart.

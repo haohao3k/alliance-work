@@ -23,14 +23,21 @@ import { type AnthropicRequest, anthropicModel, responsesModel, toolHistory } fr
 
 const enabled = process.env.ALLIANCE_NATIVE_PASEO_TESTS === "1";
 const roles = allRoles as Role[];
-// The fleet-derived sizes: the Supervisor observes and sends, a Peer only sends, a Lens has none, HQ and Lead create, retire and answer, the Lead also places workspaces.
-const toolCount: Record<Role, number> = { hq: 11, supervisor: 4, lead: 11, peer: 1, lens: 0 };
+// The fleet-derived sizes: Supervisor has 15 read-only observability tools (zero steer/create), Peer only sends, Lens has none, Director/HQ and Lead create, retire, answer, and place workspaces.
+const toolCount: Record<Role, number> = {
+  director: 11,
+  hq: 11,
+  supervisor: 15,
+  lead: 11,
+  peer: 1,
+  lens: 0,
+};
 type Role = keyof typeof rolePaseoTools;
 const peerModel = "claude-sonnet-5-5";
 const claudeModel = (role: Role) => (role === "lens" ? "claude-opus-5-5" : peerModel);
 const codexModel = (role: Role) => (role === "lens" ? "gpt-6-astra" : "gpt-6.1-sol");
 const roleOf = (text: string) => {
-  const found = /(?:\n|\\n)# (HQ|Supervisor|Lead|Peer|Lens)(?:\n|\\n)/.exec(text)?.[1];
+  const found = /(?:\n|\\n)# (Director|HQ|Supervisor|Lead|Peer|Lens)(?=\s|\\n|$)/.exec(text)?.[1];
   assert(found, "model request carries its role instructions");
   return found.toLowerCase() as Role;
 };
@@ -310,6 +317,8 @@ test("Paseo lists each role only its tools, for every harness, and a denied call
       const { listed, called } = await paseoToolsFor(agent.id, { call: "create_schedule" });
       assert.deepEqual(listed, [...rolePaseoTools[role]].sort(), `${harness} ${role}`);
       assert.equal(called?.isError, true, `${harness} ${role} cannot create a native schedule`);
+      // Archive probe sessions so singleton Director/Lead guards allow testing every harness cleanly.
+      await env.api.agents.ref(agent.id).archive();
     }
 });
 
@@ -325,6 +334,7 @@ test("Claude roles are offered only their Paseo tools and no harness-local subag
       config: { provider: `alliance-claude-${role}/${claudeModel(role)}`, modeId: "bypassPermissions" },
     });
     await agent.run("Reply OK.", { timeoutMs: 120000 });
+    await env.api.agents.ref(agent.id).archive();
   }
   const seen = env.claude.requests.slice(before);
   assert.equal(seen.length, roles.length);
@@ -378,6 +388,7 @@ test("Codex roles reach only their Paseo tools and no goal loop", {
       config: { provider: `alliance-codex-${role}/${codexModel(role)}`, modeId: "full-access" },
     });
     await agent.run("Reply OK.", { timeoutMs: 120000 });
+    await env.api.agents.ref(agent.id).archive();
   }
   const outputs = env.codex.requests
     .slice(before)

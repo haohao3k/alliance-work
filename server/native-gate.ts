@@ -17,7 +17,7 @@ const ALLIANCE_HARNESS: Record<string, string> = {
 
 /** The refusal for a Supervisor parent, whatever it tries to create: its allowed child roles are none. */
 export const SUPERVISOR_CREATES_NOTHING =
-  "The Supervisor never creates agents; ask the Lead (it observes and corrects with send_agent_prompt, the Lead coordinates).";
+  "The Supervisor never creates agents; ask the Director or Lead (it is read-only and reports to the Director without steering workers).";
 
 /** The provider of the agent a new session is created for, null for a session with no parent (the Human's own). */
 export async function parentProvider(

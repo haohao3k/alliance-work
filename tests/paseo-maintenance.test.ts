@@ -134,17 +134,26 @@ test("native Paseo switches release roots and restores the previous plugin after
     });
     const flexibleSnapshot = (await flexibleLead.refresh())?.agent;
     assert.match(flexibleSnapshot?.title ?? "", /^\[lead\] \[[^\]]+\] Docs review$/u);
+    assert.equal(flexibleSnapshot?.model, "gpt-6.1-sol");
+    assert.equal(flexibleSnapshot?.thinkingOptionId, "xhigh");
+    // Per-repo Lead singleton guard refuses a second live Lead in the same repo until the active one is archived.
+    await assert.rejects(
+      workspace.agents.create({
+        title: "[hq] [ExampleApp] C20 docs",
+        config: { provider: "alliance-codex-lead/gpt-6-astra", thinkingOptionId: "medium" },
+      }),
+      new RegExp(flexibleLead.id),
+    );
+    await flexibleLead.detach();
+    await flexibleLead.archive();
+
     const namedLead = await workspace.agents.create({
       title: "[hq] [ExampleApp] C20 docs",
       config: { provider: "alliance-codex-lead/gpt-6-astra", thinkingOptionId: "medium" },
     });
     assert.equal((await namedLead.refresh())?.agent.title, "[lead] [ExampleApp] C20 docs");
+    await namedLead.detach();
     await namedLead.archive();
-
-    assert.equal(flexibleSnapshot?.model, "gpt-6.1-sol");
-    assert.equal(flexibleSnapshot?.thinkingOptionId, "xhigh");
-    await flexibleLead.detach();
-    await flexibleLead.archive();
     const premiumPeer = await workspace.agents.create({
       config: { provider: "alliance-codex-peer/gpt-6-astra", thinkingOptionId: "xhigh" },
     });

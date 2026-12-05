@@ -83,7 +83,12 @@ export async function launchPlan(
 ) {
   cwd = resolve(cwd);
   const manifest = await loadManifest(home);
-  const profile = manifest.profiles[id];
+  const aliasId = id.endsWith("-hq")
+    ? `${id.slice(0, -3)}-director`
+    : id.endsWith("-director")
+      ? `${id.slice(0, -9)}-hq`
+      : null;
+  const profile = manifest.profiles[id] ?? (aliasId ? manifest.profiles[aliasId] : undefined);
   if (!profile) throw new Error(`Unknown Alliance profile: ${id}`);
   await verifyProfile(profile);
   if (ambient.PASEO_AGENT_ID && (!ambient.ALLIANCE_BOUND_ROOM || !ambient.ALLIANCE_WORKSPACE_CWD))

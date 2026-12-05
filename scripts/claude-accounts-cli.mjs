@@ -37,6 +37,6 @@ export async function claudeAccountsCommand(home, args) {
   }
   if (args.length === 0 || (args[0] === "status" && args.length === 1)) return claudeAccountsState(home);
   throw new Error(
-    "Usage: accounts status | accounts import NAME (hidden prompt/stdin; a-z, 0-9, -; max 24) | accounts select default|hq|supervisor|lead|peer|lens legacy|NAME|inherit. Never pass tokens as arguments.",
+    "Usage: accounts status | accounts import NAME (hidden prompt/stdin; a-z, 0-9, -; max 24) | accounts select default|director|hq|supervisor|lead|peer|lens legacy|NAME|inherit. Never pass tokens as arguments.",
   );
 }

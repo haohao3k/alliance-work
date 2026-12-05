@@ -244,13 +244,18 @@ export function PoolEditor({
   );
 }
 
-const ROLE_SCOPES: BindingScope[] = AGENT_ROLES.map((role) => ({ kind: "role", role }));
+const ROLE_SCOPES: BindingScope[] = AGENT_ROLES.filter((role) => role !== "hq").map((role) => ({
+  kind: "role",
+  role,
+}));
 
 export const scopeLabel = (scope: BindingScope, rooms: Room[]) =>
   scope.kind === "room"
     ? `Room: ${rooms.find((r) => r.id === scope.id)?.title ?? scope.id}`
     : scope.kind === "role"
-      ? `Role: ${scope.role}`
+      ? scope.role === "hq"
+        ? "Role: hq (legacy director)"
+        : `Role: ${scope.role}`
       : "Host default";
 
 /**

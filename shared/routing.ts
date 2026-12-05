@@ -653,7 +653,7 @@ export function diagnoseRoutingConfig(
 }
 
 /**
- * Render a compact, live-filtered Effective Model Routing table for HQ & Lead system prompts.
+ * Render a compact, live-filtered Effective Model Routing table for Director & Lead system prompts.
  * Only verified/usable routes are advertised so owners never guess dead harnesses or stale IDs.
  */
 export function formatEffectiveRoutingPrompt(
@@ -674,7 +674,7 @@ export function formatEffectiveRoutingPrompt(
   const lines: string[] = [
     "# Model routing (effective, live-filtered; guidance, not a hard limit)",
     `Installed harnesses on this host: ${installed.length ? installed.join(", ") : "none"}.`,
-    "AGY runs Gemini only (effort is encoded in the AGY model ID). Owner roles (`hq`, `lead`) keep a `high` effort floor. Raise model or effort for a specific unresolved problem and record why in the assignment.",
+    "AGY runs Gemini only (effort is encoded in the AGY model ID). Owner roles (`director`, `lead`) keep a `high` effort floor. Raise model or effort for a specific unresolved problem and record why in the assignment.",
     "Run `alliance-work route resolve --tier <tier> [--role <role>]` before delegating if quota shifts mid-session.",
     "",
     "| Tier | Work | Active route (`provider/model`) | Effort | Status |",

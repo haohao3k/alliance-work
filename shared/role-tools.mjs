@@ -73,11 +73,12 @@ export const paseoCatalog = [
   ].map((name) => `browser_${name}`),
 ];
 
-// Owners create, steer, retire and cancel the children they own, and answer a child's permission request,
-// as Paseo's own notice asks (auto-deny still applies at 5 minutes). list_providers omits model IDs and
-// efforts in Paseo 0.16.2, so choosing a child's model also needs list_models. Titles are set on
-// create_agent, so there is no update_agent. HQ and the Lead open a child's worktree through
-// create_workspace: a worktree opened any other way becomes a separate Paseo project.
+// Owners (Director/legacy HQ and Lead) create, steer, retire and cancel the children they own, and
+// answer a child's permission request, as Paseo's own notice asks (auto-deny still applies at 5
+// minutes). list_providers omits model IDs and efforts in Paseo 0.16.2, so choosing a child's model
+// also needs list_models. Titles are set on create_agent, so there is no update_agent. Director and
+// Lead open a child's worktree through create_workspace: a worktree opened any other way becomes a
+// separate Paseo project.
 const owner = [
   "archive_agent",
   "cancel_agent",
@@ -91,15 +92,32 @@ const owner = [
   "respond_to_permission",
   "send_agent_prompt",
 ];
-// The Supervisor observes the room's lanes and corrects at once; it never creates, cancels, archives,
-// places workspaces or answers permissions (the Lead decides and coordinates). Observe + send only.
-const supervisor = ["get_agent_activity", "get_agent_status", "list_agents", "send_agent_prompt"];
+// The Supervisor is strictly read-only observability (+ reporting up to Director via `alliance-work tell`);
+// it never creates, cancels, archives, places workspaces, answers permissions, or steers Lead/Peer/Lens.
+const supervisor = [
+  "capture_terminal",
+  "get_agent_activity",
+  "get_agent_status",
+  "inspect_schedule",
+  "list_agents",
+  "list_hosts",
+  "list_models",
+  "list_pending_permissions",
+  "list_profiles",
+  "list_providers",
+  "list_schedules",
+  "list_terminals",
+  "list_workspace_scripts",
+  "list_workspaces",
+  "schedule_logs",
+];
 
 /**
  * Exact Paseo MCP allowlist per role. A Peer is a leaf that only reaches its owner; a Lens has no Paseo
- * tools at all (its independence is the point), so it gets no Paseo endpoint.
+ * tools at all (its independence is the point), so it gets no Paseo endpoint. Legacy `hq` mirrors `director`.
  */
 export const rolePaseoTools = {
+  director: owner,
   hq: owner,
   supervisor,
   lead: owner,
@@ -154,12 +172,13 @@ export const roleChildren = { supervisor: [] };
 /** The roles a member of that role is expected to create, for the message that names the alternative. */
 /** @param {string} role */
 export const childRoles = (role) =>
-  roleChildren[role] ?? (role === "hq" ? ["lead", "supervisor", "peer", "lens"] : ["peer", "lens"]);
+  roleChildren[role] ??
+  (role === "director" || role === "hq" ? ["lead", "supervisor", "peer", "lens"] : ["peer", "lens"]);
 
 /**
  * The harness mode that asks for no approval. Nobody is there to approve a member's commands (a request is
- * denied after 5 minutes), so a member created in an asking mode only stalls: every role but HQ, whose mode
- * the Human picks, runs in this one whatever its creator asked for. Pi has no modes.
+ * denied after 5 minutes), so a member created in an asking mode only stalls: every role but Director/HQ,
+ * whose mode the Human picks, runs in this one whatever its creator asked for. Pi has no modes.
  */
 const fullAccessMode = {
   claude: "bypassPermissions",
@@ -169,4 +188,4 @@ const fullAccessMode = {
 };
 /** @param {string} harness @param {string} role @param {string | null | undefined} requested */
 export const memberMode = (harness, role, requested) =>
-  role === "hq" ? requested : (fullAccessMode[harness] ?? requested);
+  role === "director" || role === "hq" ? requested : (fullAccessMode[harness] ?? requested);

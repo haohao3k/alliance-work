@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { PaseoApi } from "@getpaseo/client";
-import { type GateMember, type GateRuntime, memberCreationRefusal } from "../server/role-gate";
+import {
+  type GateMember,
+  type GateRuntime,
+  memberCreationRefusal,
+  singletonCreationRefusal,
+} from "../server/role-gate";
 import { memberMode } from "../shared/role-tools.mjs";
 import { temporary } from "./temp";
 
 const providers: Record<string, string> = {
+  director: "alliance-claude-director",
   hq: "alliance-claude-hq",
   lead: "alliance-claude-lead",
   peer: "alliance-codex-peer",
@@ -74,8 +81,11 @@ test("an HQ that lives in the project repo opens that repo's first members", asy
 
 test("a Supervisor creates no member at all", async () => {
   const { repo, create } = await world();
-  for (const role of ["lead", "peer", "lens", "supervisor", "hq"])
-    assert.match((await create(role, "sup", repo)) ?? "", /Supervisor never creates agents; ask the Lead/);
+  for (const role of ["lead", "peer", "lens", "supervisor", "director", "hq"])
+    assert.match(
+      (await create(role, "sup", repo)) ?? "",
+      /Supervisor never creates agents; ask the Director or Lead/,
+    );
 });
 
 test("a member cannot create a Lead, Supervisor, Peer or Lens in a directory the Human reserved for HQ", async () => {
@@ -126,15 +136,17 @@ test("only the home settings reserve a directory; exempt wins and a broken file 
   assert.equal(await create("peer", "lead", repo), null);
 });
 
-test("every member but HQ runs in the harness mode that asks for no approval", () => {
+test("every member but Director/HQ runs in the harness mode that asks for no approval", () => {
   for (const role of ["supervisor", "lead", "peer", "lens"]) {
     assert.equal(memberMode("claude", role, "auto"), "bypassPermissions");
     assert.equal(memberMode("claude", role, undefined), "bypassPermissions");
     assert.equal(memberMode("codex", role, "auto"), "full-access");
     assert.equal(memberMode("pi", role, undefined), undefined, "Pi has no modes");
   }
-  assert.equal(memberMode("claude", "hq", "auto"), "auto", "the Human picks HQ's mode");
-  assert.equal(memberMode("codex", "hq", undefined), undefined);
+  for (const role of ["director", "hq"]) {
+    assert.equal(memberMode("claude", role, "auto"), "auto", `the Human picks ${role}'s mode`);
+    assert.equal(memberMode("codex", role, undefined), undefined);
+  }
 });
 
 test("concurrent writable lead/peer in the same checkout is refused; read-only roles, hq, archived/stopped/concluded writers and worktrees are allowed", async () => {
@@ -193,7 +205,8 @@ test("concurrent writable lead/peer in the same checkout is refused; read-only r
   assert.match(peerRefusal ?? "", /create_workspace/);
   assert.match(peerRefusal ?? "", /--new-workspace local/);
   assert.match(peerRefusal ?? "", /lead1/);
-  assert.match((await attempt("lead", "hq", repo, "lead2")) ?? "", /concurrent writer/i);
+  const secondLeadRefusal = await attempt("lead", "hq", repo, "lead2");
+  assert.match(secondLeadRefusal ?? "", /another live Lead \(lead1\)/);
 
   // SLP workflow: lead1 itself MAY delegate to a single Peer inside lead1's own checkout,
   // while a second concurrent Peer in that same checkout is refused.
@@ -203,11 +216,224 @@ test("concurrent writable lead/peer in the same checkout is refused; read-only r
   assert.match(secondPeerRefusal ?? "", /concurrent writer/i);
   assert.match(secondPeerRefusal ?? "", /peer1/);
 
-  // Read-only roles, HQ itself, self-open, and isolated worktree checkouts remain allowed.
+  // Read-only roles, self-open, and isolated worktree checkouts remain allowed; a 2nd Director/HQ is refused.
   assert.equal(await attempt("lens", "lead1", repo, "lens2"), null);
   assert.equal(await attempt("supervisor", "hq", repo, "sup1"), null);
-  assert.equal(await attempt("hq", "lead1", repo, "hq2"), null);
+  assert.match((await attempt("hq", "lead1", repo, "hq2")) ?? "", /another live Director \(hq/);
+  assert.match((await attempt("director", undefined, repo, "dir2")) ?? "", /another live Director \(hq/);
+  assert.equal(await attempt("hq", "lead1", repo, "hq"), null, "self does not collide with self");
   assert.equal(await attempt("lead", "hq", repo, "lead1"), null, "self does not collide with self");
   assert.equal(await attempt("peer", "lead1", worktree, "peer-wt"), null, "isolated worktree allowed");
   assert.equal(await attempt("peer", undefined, repo, "human-peer"), null, "Human-owned session allowed");
+});
+
+test("singleton Director guard allows only one live director/hq globally and names the active ID", async () => {
+  const home = await temporary("alliance-singleton-director-");
+  const portfolio = join(home, "portfolio");
+  const repo = join(home, "repo");
+  await mkdir(portfolio);
+  await mkdir(repo);
+
+  const liveAgents: Record<
+    string,
+    { id: string; provider: string; status: string; archivedAt?: string | null }
+  > = {
+    "dir-live": { id: "dir-live", provider: "alliance-claude-director", status: "idle", archivedAt: null },
+  };
+  const livePaseo = {
+    agents: {
+      list: async () => ({ entries: Object.values(liveAgents).map((agent) => ({ agent })) }),
+      ref: (id: string) => ({
+        refresh: async () => (liveAgents[id] ? { agent: liveAgents[id] } : null),
+      }),
+    },
+  } as unknown as PaseoApi;
+  let stored: GateMember[] = [{ id: "dir-live", role: "director", roomId: "r-port", cwd: portfolio }];
+  const runtime: GateRuntime = {
+    home,
+    peekRoom: async (cwd) =>
+      cwd === portfolio ? { id: "r-port", cwd: portfolio } : { id: "r-repo", cwd: repo },
+    store: { members: () => stored },
+  };
+
+  // Second director or legacy hq (even in another room or created directly by Human) is refused naming dir-live.
+  for (const role of ["director", "hq"]) {
+    const refusal = await memberCreationRefusal(
+      { agentId: "dir-new", reason: "create", provider: `alliance-codex-${role}`, cwd: repo, labels: {} },
+      livePaseo,
+      async () => runtime,
+    );
+    assert.match(refusal ?? "", /another live Director \(dir-live/);
+    assert.match(refusal ?? "", /reuse dir-live or archive it/i);
+  }
+  // Self-open and resume are never refused.
+  assert.equal(
+    await singletonCreationRefusal(
+      { agentId: "dir-live", provider: "alliance-claude-director", cwd: portfolio },
+      livePaseo,
+      runtime,
+    ),
+    null,
+  );
+  assert.equal(
+    await memberCreationRefusal(
+      {
+        agentId: "dir-new",
+        reason: "resume",
+        provider: "alliance-claude-director",
+        cwd: portfolio,
+        labels: {},
+      },
+      livePaseo,
+      async () => runtime,
+    ),
+    null,
+  );
+
+  // Once archived in Paseo (or store), creating a replacement director succeeds.
+  liveAgents["dir-live"].archivedAt = "2026-12-01T00:00:00Z";
+  assert.equal(
+    await memberCreationRefusal(
+      {
+        agentId: "dir-next",
+        reason: "create",
+        provider: "alliance-codex-director",
+        cwd: portfolio,
+        labels: {},
+      },
+      livePaseo,
+      async () => runtime,
+    ),
+    null,
+  );
+
+  // Symmetric compat: a live legacy hq blocks spawning a new director too.
+  stored = [{ id: "hq-legacy", role: "hq", roomId: "r-port", cwd: portfolio }];
+  liveAgents["hq-legacy"] = {
+    id: "hq-legacy",
+    provider: "alliance-claude-hq",
+    status: "closed",
+    archivedAt: null,
+  };
+  const legacyRefusal = await memberCreationRefusal(
+    { agentId: "dir-after", reason: "create", provider: "alliance-claude-director", cwd: repo, labels: {} },
+    livePaseo,
+    async () => runtime,
+  );
+  assert.match(legacyRefusal ?? "", /another live Director \(hq-legacy/);
+});
+
+test("singleton per-repo Lead guard blocks duplicate Leads across git worktrees and subdirs while allowing other repos", async () => {
+  const home = await temporary("alliance-singleton-lead-");
+  const repoA = join(home, "repo-a");
+  const repoASub = join(repoA, "packages", "core");
+  const repoAWt = join(home, "repo-a-wt");
+  const repoB = join(home, "repo-b");
+  await mkdir(repoASub, { recursive: true });
+  await mkdir(repoB, { recursive: true });
+
+  const git = (cwd: string, ...args: string[]) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@t", ...args], { cwd });
+  for (const r of [repoA, repoB]) {
+    git(r, "init", "-q");
+    await writeFile(join(r, "README.md"), "hi\n");
+    git(r, "add", ".");
+    git(r, "commit", "-qm", "init");
+  }
+  git(repoA, "worktree", "add", "-q", "-b", "wt-branch", repoAWt);
+
+  const liveAgents: Record<
+    string,
+    { id: string; provider: string; status: string; cwd: string; archivedAt?: string | null }
+  > = {
+    "dir-1": {
+      id: "dir-1",
+      provider: "alliance-claude-director",
+      status: "idle",
+      cwd: home,
+      archivedAt: null,
+    },
+    "lead-a": { id: "lead-a", provider: "alliance-codex-lead", status: "idle", cwd: repoA, archivedAt: null },
+  };
+  const livePaseo = {
+    agents: {
+      list: async () => ({ entries: Object.values(liveAgents).map((agent) => ({ agent })) }),
+      ref: (id: string) => ({
+        refresh: async () => (liveAgents[id] ? { agent: liveAgents[id] } : null),
+      }),
+    },
+  } as unknown as PaseoApi;
+  const stored: GateMember[] = [
+    { id: "dir-1", role: "director", roomId: "r-home", cwd: home },
+    { id: "lead-a", role: "lead", roomId: "r-a", cwd: repoA },
+  ];
+  const runtime: GateRuntime = {
+    home,
+    peekRoom: async (cwd) => (cwd.startsWith(repoB) ? { id: "r-b", cwd: repoB } : { id: "r-a", cwd: repoA }),
+    store: { members: () => stored },
+  };
+
+  // Second lead in repoA root, subdirectory, OR git worktree is refused and names lead-a.
+  for (const target of [repoA, repoASub, repoAWt]) {
+    const refusal = await memberCreationRefusal(
+      {
+        agentId: "lead-dup",
+        reason: "create",
+        provider: "alliance-claude-lead",
+        cwd: target,
+        labels: { "paseo.parent-agent-id": "dir-1" },
+      },
+      livePaseo,
+      async () => runtime,
+    );
+    assert.match(refusal ?? "", /another live Lead \(lead-a\)/, target);
+    assert.match(refusal ?? "", /reuse lead-a or archive it/i, target);
+  }
+
+  // Different repository repoB IS allowed its own Lead, and repoA's worktree still allows a Peer.
+  assert.equal(
+    await memberCreationRefusal(
+      {
+        agentId: "lead-b",
+        reason: "create",
+        provider: "alliance-claude-lead",
+        cwd: repoB,
+        labels: { "paseo.parent-agent-id": "dir-1" },
+      },
+      livePaseo,
+      async () => runtime,
+    ),
+    null,
+  );
+  assert.equal(
+    await memberCreationRefusal(
+      {
+        agentId: "peer-wt",
+        reason: "create",
+        provider: "alliance-codex-peer",
+        cwd: repoAWt,
+        labels: { "paseo.parent-agent-id": "lead-a" },
+      },
+      livePaseo,
+      async () => runtime,
+    ),
+    null,
+  );
+
+  // Archiving lead-a allows spawning a replacement Lead in repoA.
+  liveAgents["lead-a"].archivedAt = "2026-12-01T00:00:00Z";
+  assert.equal(
+    await memberCreationRefusal(
+      {
+        agentId: "lead-a2",
+        reason: "create",
+        provider: "alliance-claude-lead",
+        cwd: repoA,
+        labels: { "paseo.parent-agent-id": "dir-1" },
+      },
+      livePaseo,
+      async () => runtime,
+    ),
+    null,
+  );
 });

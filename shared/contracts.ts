@@ -4,7 +4,11 @@ import { IntegrationPlan } from "./integration.mjs";
 import { workKinds } from "./naming";
 import { ObligationRecord } from "./obligations";
 
-export const Role = z.enum(["hq", "supervisor", "lead", "peer", "lens"]);
+export const CANONICAL_ROLES = ["director", "supervisor", "lead", "peer", "lens"] as const;
+export const Role = z.enum(["director", "hq", "supervisor", "lead", "peer", "lens"]);
+export const isDirectorRole = (role: string | null | undefined): role is "director" | "hq" =>
+  role === "director" || role === "hq";
+export const canonicalRole = (role: string): string => (role === "hq" ? "director" : role);
 export const Harness = z.enum(["codex", "claude", "pi", "devin", "agy"]);
 export const HandbackPhase = z.enum(["active", "review", "blocked", "waiting", "archived"]);
 export const ALLIANCE_ALERT_KIND = "alliance-alert";
@@ -263,6 +267,7 @@ export const memberTell = defineRpc({
     agentId: z.string().min(1),
     message: z.string().min(1).max(262_144),
     interrupt: z.boolean().optional(),
+    actorId: z.string().min(1).nullable().optional(),
   }),
   output: z.object({ sent: z.literal(true), mode: z.enum(["steer", "interrupt"]) }),
 });
@@ -304,6 +309,7 @@ export const memberDisposition = defineRpc({
     decidedBy: z.string().nullable().optional(),
     rework: z.object({ sent: z.boolean(), error: z.string().optional() }).optional(),
     warning: z.string().optional(),
+    radarWarnings: z.array(z.string()).optional(),
   }),
 });
 
@@ -324,6 +330,7 @@ export const memberAcceptCheck = defineRpc({
     dryRun: z.literal(true),
     ok: z.boolean(),
     blockers: z.array(z.string()),
+    radarWarnings: z.array(z.string()).optional(),
   }),
 });
 

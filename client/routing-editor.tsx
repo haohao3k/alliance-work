@@ -263,7 +263,7 @@ function EditorBody({
     mutationFn: () => saveRpc({ config: draft, revision: initial.revision }),
     onSuccess: (next) => {
       setError("");
-      onSaved(next, "Routing saved to routing.json. New HQ/Lead launches will use it immediately.");
+      onSaved(next, "Routing saved to routing.json. New Director/Lead launches will use it immediately.");
     },
     onError: (err) => setError(err instanceof Error ? err.message : String(err)),
   });
@@ -684,7 +684,7 @@ function EditorBody({
 
       <View style={{ gap: 6 }}>
         <Text style={{ color: c.foreground, fontSize: 12, fontWeight: "600" }}>
-          Operator note (appended to HQ/Lead effective routing prompt)
+          Operator note (appended to Director/Lead effective routing prompt)
         </Text>
         <TextInput
           accessibilityLabel="Operator routing note"

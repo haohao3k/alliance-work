@@ -1,12 +1,15 @@
 # Alliance Work
 
-Lean, AFK-safe isolated agent rooms on native Paseo, with separate Codex, Claude Code, Pi and
-optional macOS Devin homes for **HQ**, **Supervisor**, **Lead**, **Peer** and **Lens**. Roles
-assign responsibility and authority rather than capability ceilings; agents retain their native
-reasoning and tools. Start an HQ in a project repo, or in `~/alliance-workspace` (created by the
-installer) to coordinate across repositories: HQ calls a Peer or Lens directly for one bounded
-task, or opens a Lead (and an optional Supervisor) in the target repo so Lead delegates Peers in
-isolated git worktrees.
+Lean, AFK-safe isolated agent rooms on native Paseo, with separate Codex, Claude Code, Pi, AGY and
+optional macOS Devin homes for **Director** (legacy **HQ**), **Supervisor**, **Lead**, **Peer** and
+**Lens**. Roles assign responsibility and authority rather than capability ceilings; agents retain
+their native reasoning and tools. Standard topology:
+**`Human <-> Director (~/.alliance-work) -> Lead (1 per repo) -> Peer/Lens (in worktree)`**. Run a
+single **Director** globally (anchored at `~/.alliance-work` / `~/alliance-workspace`) to talk to
+the Human and coordinate repositories: Director calls a Peer or Lens directly for one bounded task,
+or opens **at most one live Lead per repo** so Lead delegates Peers in isolated git worktrees.
+Legacy `hq` rooms and `alliance-<harness>-hq` providers stay supported as backwards-compatible
+aliases of `director`.
 
 [Hướng dẫn sử dụng tiếng Việt](docs/quickstart.vi.md) · [Installation, auth and operations](docs/operations.md) · [Video demo](https://github.com/haohao3k/alliance-work/releases/download/v0.1.3/alliance-work-demo.mp4)
 
@@ -53,7 +56,8 @@ assignment in the native chat.
 (filter by `all`, `working`, `attention`, `idle`, search, **Add project**, **Show archived**, open
 obligations, live 0-token Paseo tool activity, and one-click session jump) and **Accounts & Pools**. The sidebar
 workspace badge highlights members needing Human decisions, degraded Supervisors, or stalls, and
-the room HQ timeline receives deduplicated zero-prompt alert cards without starting an LLM turn.
+the room Director/HQ timeline receives deduplicated zero-prompt alert cards (including Radar `FAIL`
+cards) without starting an LLM turn.
 
 ### Better Paseo alongside Alliance
 
@@ -77,7 +81,7 @@ alliance-work doctor
 alliance-work status                # workSafety, owners, handback phases, decisions, alerts, live activity
 ```
 
-Shared auth covers **HQ, Supervisor, Lead, Peer and Lens**. Alliance reads the source Codex access
+Shared auth covers **Director (legacy HQ), Supervisor, Lead, Peer and Lens**. Alliance reads the source Codex access
 token and supplies it to each native app-server in memory (`ephemeral` store). It copies no refresh
 token, creates no auth symlink and imports no daily skills, plugins, MCP configuration or
 instructions. The original Codex owns token renewal; if a token expires, refresh or run `codex login`
@@ -113,7 +117,7 @@ restart a running daemon and restore managed files if activation fails. See
 
 | Path | Contents |
 | --- | --- |
-| `~/.alliance-work` | Installation record, profile manifest, `rooms.sqlite`, room artifacts, releases and backups |
+| `~/.alliance-work` | Installation record, profile manifest, `rooms.sqlite`, `reports/`, room artifacts & `radar/events.jsonl`, releases and backups |
 | `~/.codex-alliance-work/<role>` | Independent Codex configuration and sessions |
 | `~/.claude-alliance-work/<role>` | Independent Claude configuration and credentials |
 | `~/.pi-alliance-work/<role>` | Independent Pi configuration and credentials |
@@ -135,46 +139,73 @@ Paseo owns agents, workspaces, native MCP, `notifyOnFinish` and conversations. A
 three-layer SLP role prompts, deterministic AFK-safe supervision, durable obligations and
 candidate-bound acceptance with no extra coordination MCP server or second message transport:
 
+- **Hierarchy, singletons & backwards compatibility:** `Human <-> Director (~/.alliance-work) -> Lead (1 per repo) -> Peer/Lens (in worktree)`.
+  Creation gates (`server/role-gate.ts`) allow **at most one live Director globally** and **at most
+  one live Lead per repository**, naming the active ID so callers reuse or archive it. Existing
+  persisted `hq` rooms, stores and `alliance-<harness>-hq` providers remain supported seamlessly as
+  aliases of `director`.
+- **Human Communication Contract (anti-bloat replies):** Director (and legacy HQ) replies to the
+  Human are strictly **≤ 10 lines** answering only **3 core questions**: (1) **Status** (`Done` /
+  `Blocked` / `In Progress`), (2) **Verification result** (test pass/fail, measured metrics), and
+  (3) **Decision / action needed from Human**. Raw hashes (`commit hash`, `AST ID`, telemetry IDs,
+  SHA-1/SHA-256) are forbidden unless the Human asks with `--verbose` or a debug command, and
+  verbose self-justifications are forbidden. Full technical logs, diffs and hashes go to
+  `~/.alliance-work/reports/<report>.md` with only a short path/link sent to the Human.
 - **Three-layer SLP prompts & zero context leakage:** `shared/slp.mjs` compiles role instructions
-  with strict per-role word budgets (`hq`/`lead` ≤ 2200, `supervisor` ≤ 1950, `peer` ≤ 1200,
-  `lens` ≤ 1000). All roles share [engineering laws](room/policies/engineering-laws.md);
-  [owner duties](room/policies/owner-duties.md) (8 planning/execution anti-patterns, anti-bias
-  framing without authority quotes or model names, and 2-axis correctness + architecture verification
-  with separate measured user benefit) load only for `hq`, `lead` and `supervisor` and never leak
-  into `peer` or `lens`. See [Roles, SLP prompts and creation gates](docs/operations.md#roles-slp-prompts-and-creation-gates).
+  with strict per-role word budgets (`director`/`hq` ≤ 2400, `lead` ≤ 2300, `supervisor` ≤ 2100,
+  `peer` ≤ 1200, `lens` ≤ 1000). All roles share [engineering laws](room/policies/engineering-laws.md);
+  [owner duties](room/policies/owner-duties.md) load only for `director`, `hq`, `lead` and
+  `supervisor` and never leak into `peer` or `lens`. See
+  [Roles, SLP prompts and creation gates](docs/operations.md#roles-slp-prompts-and-creation-gates).
 - **Worktrees, not file fences:** split Peer lanes by domain and outcome—never by file restrictions.
   One Peer may share Lead's checkout; give concurrent writable Peers isolated git worktrees via
   Paseo `create_workspace` (`isolation: "worktree"`), let each Peer touch every layer its domain
   needs, and let Lead resolve merge conflicts at integration. Creation gates block two concurrent
   writable `lead`/`peer` sessions in the same checkout.
-- **Safe Workflow Maintainer Supervisor:** the optional **Supervisor** carries **0% product business
-  logic**, creates zero agents and never decides acceptance. It acts on Watcher/Observer anomalies
-  and runs post-sprint audits (including green sprints) with `alliance-friction` (`keep / simplify /
-  remove` retrospective pruning), records durable lessons in `<repo>/.alliance/lessons.md` and
-  `<home>/lessons.md`, and prepares reversible workflow/skill/prompt PRs in an isolated
-  branch/worktree for Human or HQ review.
+- **Embedded 24/7 Radar Plugin & Soft Accept Gate:** continuous room monitoring runs inside the
+  Paseo plugin daemon via **PA1 (stateless 1-shot judge)** across 4 native hooks (`brief`, `scan`,
+  `handback` + `diff`, and `accept`) with **0 timer polling**, **zero auto-spawned Supervisor** and
+  **zero worker steering**:
+  - **Layer 1 (0-token sensors)** catches mechanical signals (`tool-loop`, `silent-hang`,
+    `scope-drift`, unanchored brief stubs, skipped tests/empty catches, ownership contention, secret
+    hints); **Layer 2 (stateless 1-shot judge)** evaluates **Room-Radar (15+5 = 20 checks)** and
+    **Decision-Radar (8+3 = 11 `DIFF_CODE` checks)** using the `radar` tier in `routing.json`
+    (degrading cleanly to Layer 1 when offline).
+  - Two code-enforced invariants: **`evidence_bound_verdict`** (any `FAIL` without primary evidence
+    downgrades to `UNVERIFIED_RISK`) and **`signal_only_escalation`** (clean `PASS` logs silently;
+    `FAIL` appends a 0-token `alliance-alert` card to Director/HQ). Every verdict appends to
+    `~/.alliance-work/rooms/<id>/radar/events.jsonl`.
+  - **Soft Accept Gate:** `accept --dry-run` and `accept` surface active `radarWarnings` and
+    Director alert cards without hard-blocking `accept`. See
+    [Plugin Radar engine and Soft Accept Gate](docs/operations.md#plugin-radar-engine-and-soft-accept-gate).
+- **Read-only on-demand Supervisor:** never auto-spawned, **0% product business logic**, creates
+  zero agents, locked to read-only Paseo tools, and **never steers** Lead/Peer/Lens. Spawned only on
+  explicit post-sprint / green-sprint audit requests to read `rooms/<id>/radar/events.jsonl` with
+  `alliance-friction`, `alliance-room-radar` and `alliance-decision-radar`, record lessons in
+  `<repo>/.alliance/lessons.md`, and open reversible workflow PRs in an isolated worktree for
+  Human/Director review.
 - **AFK-safe coordination CLI & zero-token native tracking:** replace runaway continuation and
   timer-polling loops with native Paseo `notifyOnFinish`, real-time `timeline.subscribe` monitoring
   (0 tokens), and two lean primitives:
   - `alliance-work tell <id> (--file <path> | <message...>) [--interrupt]` — non-interrupting by
-    default (`steer`); `--interrupt` only for urgent harm or infinite loops; refuses bare `-`.
+    default (`steer`); `--interrupt` only for urgent harm or infinite loops; refuses bare `-`
+    (Supervisor may only message Director/HQ).
   - `alliance-work handback --phase active|review|blocked|waiting|archived --reason TEXT` — explicit
     lightweight handback state with zero auto-continuation.
   See [Telling, handback and zero-token monitoring](docs/operations.md#telling-handback-and-zero-token-monitoring).
-- **Deterministic Watcher, Native Activity Monitor & Supervisor Drift Loop:** a single 60-second
-  sweep paired with Paseo-native `timeline.subscribe` streams tracks active members at **0 LLM
-  tokens**—detecting 15-minute silent hangs, tool-failure loops, out-of-scope edits, 5-minute
-  unattended non-HQ approvals, 45-minute turn stalls, and bounded 3x deadlock reminders (`needsHuman`
-  with 0 further prompts). Work milestones (`drift_check`) and anomalies route to the idle room
-  **Supervisor** to catch semantic drift and improve workflow rules/lessons, while HQ only receives
-  zero-prompt alert cards (`timeline.append`) and never wakes on a clock. See
+- **Deterministic Watcher & alerts:** a single 60-second sweep paired with Paseo-native
+  `timeline.subscribe` streams tracks active members at **0 LLM tokens**—detecting 15-minute silent
+  hangs, tool-failure loops, out-of-scope edits, 5-minute unattended non-Director approvals,
+  45-minute turn stalls, and bounded 3x deadlock reminders (`needsHuman` with 0 further prompts).
+  Director/HQ receives zero-prompt alert cards (`timeline.append`) and never wakes on a clock. See
   [Deterministic watcher, observer and alerts](docs/operations.md#deterministic-watcher-observer-and-alerts).
 - **Three-layer live model routing & native AGY ACP:** owners choose any model and effort from the
   target role's live catalog (AGY runs native `agy acp` with Gemini-only enforcement and effort in
-  the model ID). Capability-tier fallback chains live in `routing.json` (seeded once, never
-  overwritten on update, editable in **Alliance Work → Model routing**). HQ and Lead receive a
-  live-filtered, quota-aware routing table; inspect and audit with `alliance-work models show`,
-  `alliance-work models doctor` and `alliance-work route resolve --tier TIER`. See
+  the model ID). Capability-tier fallback chains (including the `radar` judge tier) live in
+  `routing.json` (seeded once, never overwritten on update, editable in
+  **Alliance Work → Model routing**). Director/HQ and Lead receive a live-filtered, quota-aware
+  routing table; inspect and audit with `alliance-work models show`, `alliance-work models doctor`
+  and `alliance-work route resolve --tier TIER`. See
   [model and effort choice](docs/operations.md#model-and-effort-choice) and
   [AGY setup](docs/operations.md#agy-antigravity).
 - **Evidence-bound decisions & durable obligations:** owners verify candidates and close lanes
@@ -199,9 +230,10 @@ and transfer supervisory responsibility with `alliance-work members owner`
 [workflow details](docs/quickstart.vi.md).
 
 Owners choose any model and effort in the target role's live catalog. When effort is omitted,
-**HQ**, **Lead** and **Lens** default to `high` when offered; lowering HQ or Lead below `high`
-raises an effort warning. Edit `<alliance-home>/model-routing.md` and inspect with
-`alliance-work models show` ([model and effort choice](docs/operations.md#model-and-effort-choice)).
+**Director** (legacy **HQ**), **Lead** and **Lens** default to `high` when offered; lowering
+Director/HQ or Lead below `high` raises an effort warning. Edit `<alliance-home>/routing.json` (or
+legacy `<alliance-home>/model-routing.md`) and inspect with `alliance-work models show`
+([model and effort choice](docs/operations.md#model-and-effort-choice)).
 
 ### Project skills, scoped MCP and naming
 
@@ -246,6 +278,6 @@ Default tests do not call models. Native tests inspect actual Codex/Claude/Pi (a
 Devin) discovery and require those binaries. Maintenance tests exercise source switching and
 failed-candidate recovery on disposable native Paseo instances (never run `./install.sh` or `setup`
 for source checks). Real-model delegation/handback checks require usable credentials and are
-verified separately. `room/skills.json` assigns all five bundled skills in `room/skills/` to their
-roles. Contributor and release rules live in [AGENTS.md](AGENTS.md) and
+verified separately. `room/skills.json` assigns all seven bundled skills in `room/skills/` to their
+roles (including `alliance-room-radar` and `alliance-decision-radar`). Contributor and release rules live in [AGENTS.md](AGENTS.md) and
 [Releasing](docs/operations.md#releasing).

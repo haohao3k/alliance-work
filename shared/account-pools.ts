@@ -57,7 +57,7 @@ export const Pool = z.object({
 });
 export type Pool = z.infer<typeof Pool>;
 
-export const AGENT_ROLES = ["hq", "supervisor", "lead", "peer", "lens"] as const;
+export const AGENT_ROLES = ["director", "hq", "supervisor", "lead", "peer", "lens"] as const;
 /** What a binding applies to. Precedence: room > role > host. */
 export const BindingScope = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("room"), id: z.string().min(1) }),

@@ -95,7 +95,8 @@ loading, open a fresh session to verify clean context.
 To enable direct Devin CLI sessions on macOS, add `"devin"` to `<home>/executables.json` with the
 absolute path from `realpath "$(command -v devin)"`. Run `alliance-work setup --refresh` while idle,
 sign in per needed role (`alliance-work login devin peer`), and refresh the provider catalog in
-Paseo. Five `alliance-devin-<role>` providers run Devin CLI directly over ACP, keeping account and
+Paseo. Six `alliance-devin-<role>` providers (`director`, legacy `hq`, `supervisor`, `lead`, `peer`,
+`lens`) run Devin CLI directly over ACP, keeping account and
 session data inside each role's private `HOME`. Removing the pin and refreshing withdraws the
 managed aliases while retaining role homes.
 
@@ -108,7 +109,8 @@ skill, hook and MCP files while keeping project `AGENTS.md` available.
 ### AGY (Antigravity)
 
 When `agy` is on `PATH` (or pinned via `prepare:homes --agy /abs/path/to/agy`; pass `--no-agy` to
-omit it), Alliance generates five isolated `alliance-agy-<role>` providers using Paseo's native
+omit it), Alliance generates six isolated `alliance-agy-<role>` providers (`director`, legacy `hq`,
+`supervisor`, `lead`, `peer`, `lens`) using Paseo's native
 `extends: "acp"` client (`agy acp --stdio --dangerously-skip-permissions --include-default-customizations=false`),
 leaving daily `~/.gemini` state untouched.
 
@@ -182,7 +184,7 @@ alliance-work login devin peer
 # Pi: run /login inside the native session.
 ```
 
-Use any of `hq`, `supervisor`, `lead`, `peer`, `lens`; only participating roles need credentials.
+Use any of `director`, `hq` (legacy alias), `supervisor`, `lead`, `peer`, `lens`; only participating roles need credentials.
 An optional owner-only `credentials.env.json` (mode `600`, no symlinks) in a role home accepts
 explicit provider API-key variables (and `CLAUDE_CODE_OAUTH_TOKEN` for Claude roles). Ambient
 provider secrets are never inherited, and credential files are preserved across updates and excluded
@@ -409,22 +411,60 @@ alliance-work handback [--agent ID] --phase active|review|blocked|waiting|archiv
   (`activeTurnBehavior: "steer"`); pass `--interrupt` only to abort active harm or an infinite loop.
   `--file` reads a regular UTF-8 file up to 256 KiB (symlinks refused). Refuses empty messages, bare
   `-` (preventing stdin hangs), unknown/archived members, missing checkouts and permission-blocked
-  members. Automatically appends any pending compaction regrounding or effort-floor notice once.
+  members. A **Supervisor** may call `tell` only to report up to **Director** (or legacy HQ)—never
+  to steer `lead`, `peer` or `lens`. Automatically appends any pending compaction regrounding or
+  effort-floor notice once.
 - **`handback`:** records lightweight member phase (`active`, `review`, `blocked`, `waiting`,
   `archived`) and reason without spawning auto-continuation loops. Authorized for the member itself,
-  its responsible owner chain, same-room HQ, or the Human. Setting `active` clears prior
-  `humanEscalation` and deadlock reminder counters.
+  its responsible owner chain, same-room Director/HQ, or the Human. Setting `active` clears prior
+  `humanEscalation` and deadlock reminder counters; `--phase review` also triggers the embedded
+  Radar `handback` + `diff` evaluation.
 - **Zero-token Paseo-native tracking (replaces timer heartbeats):** `server/activity-monitor.ts`
   attaches native `paseo.agents.ref(id).timeline.subscribe` streams only while `lead`, `peer` or
   `lens` members are actively running, exposing `members[].liveActivity` (tool calls, failures, last
   tool/file, silence duration) at **0 LLM tokens**. Concrete anomalies (`silent-hang` ≥ 15m without
   stream events, `tool-loop` ≥ 4 consecutive or 3 repeated tool failures, `scope-drift` edits outside
-  assigned workspace/artifacts/tmp) immediately append a zero-prompt HQ alert card (`timeline.append`)
-  and queue an idle-only Supervisor digest. Work milestones (`drift_check`: ≥ 12 edited files or ≥ 30
-  tool calls in a turn, or turn completion with ≥ 6 edited files) route only to an active room
-  **Supervisor** to audit semantic drift against the brief and fold durable lessons back into
-  `.alliance/lessons.md` or workflow PRs (0 tokens when no Supervisor is present; HQ is never woken on
-  a timer).
+  assigned workspace/artifacts/tmp) and work milestones (`drift_check`: ≥ 12 edited files or ≥ 30
+  tool calls in a turn, or turn completion with ≥ 6 edited files) feed the embedded **Radar plugin**
+  directly—appending zero-prompt Director/HQ alert cards (`timeline.append`) on verified `FAIL`s
+  without waking Director on a timer or auto-spawning a Supervisor.
+
+### Plugin Radar engine and Soft Accept Gate
+
+Continuous 24/7 monitoring runs inside the Alliance Work Paseo plugin daemon (`index.server.ts`,
+`server/radar-engine.ts`, `server/radar-rules.ts`, `server/radar-judge.ts`) for 100% of rooms using
+**PA1 (stateless 1-shot daemon judge)**—with **zero timer polling**, **zero auto-spawned
+Supervisor**, and **zero steering** of `lead`, `peer` or `lens`:
+
+- **Layer 1 (0-token deterministic sensors):** hooks into `NativeActivityMonitor` plus 4 native
+  plugin lifecycle boundaries to catch mechanical signals (`tool-loop`, `silent-hang`,
+  `scope-drift`, unanchored brief stubs, effort-floor drops, skipped-test/empty-catch/silent-fallback
+  diff patterns, shared-checkout/ownership contention, and secret/PII hints):
+  1. **`brief`** (`agent.turn.before`, turn 1 of `lead`/`peer`/`lens`) → `room-radar:brief` (5 checks)
+  2. **`scan`** (`NativeActivityMonitor` anomaly or `drift_check` milestone) → `room-radar:scan` (9 checks)
+  3. **`handback` + `diff`** (`memberHandback --phase review` + `agent.turn.after` of workers AND
+     Director/HQ) → `room-radar:handback` (6 checks) + `decision-radar:diff` (11 `DIFF_CODE` checks)
+  4. **`accept` Soft Gate** (`memberAcceptCheck` / `accept --dry-run` + `memberDisposition`) → surfaces
+     active `radarWarnings` and Director/HQ alert cards without hard-blocking `alliance-work accept`.
+- **Layer 2 (stateless 1-shot LLM judge):** captures a bounded read-only snapshot (`gate`, `roomId`,
+  `agentId`, `role`, brief, recent timeline, handback reason, `git diff base..HEAD`, `headSha`, and
+  Layer 1 signals), invokes a 1-shot validated JSON evaluation using the `radar` tier in
+  `routing.json` (falling back to `mechanical` then `economical`, and degrading cleanly to Layer 1
+  findings when offline/unconfigured), and deduplicates by `(agentId, turnId, gate, headSha)`.
+- **Ruleset:** embeds all **20 Room-Radar checks** (15 original + 5 extensions across `scan`,
+  `handback`, `brief`) and all **11 Decision-Radar checks** (8 original `DIFF_CODE` + 3 extensions),
+  also shipped as `alliance-room-radar` and `alliance-decision-radar` skills.
+- **2 code-enforced operating invariants:**
+  1. **`evidence_bound_verdict`:** every `FAIL` verdict missing concrete primary evidence (`path:line`,
+     commit SHA, or command/log excerpt) is downgraded automatically in code to `UNVERIFIED_RISK`
+     with one smallest verification step.
+  2. **`signal_only_escalation`:** clean `PASS` runs stay completely silent (zero Director/HQ alert
+     cards or prompts); only `FAIL` / actionable warnings emit deduplicated zero-prompt
+     `alliance-alert` cards onto the Director/HQ timeline (visible directly to the Human even if a
+     coordinator summary omits them).
+- **Atomic ledger:** every Radar evaluation appends atomically (owner-only `0600`/`0700`) to
+  `<allianceHome>/rooms/<roomId>/radar/events.jsonl` for Director review and on-demand Supervisor
+  post-sprint audits.
 
 **Removed legacy commands:** `autonomy`, `heartbeat`, `wakeups`, `wait`, `jobs`,
 `maintenance run/hold/resume`, `usage`, `metrics`, `members keep` and the remote GitHub
@@ -486,12 +526,16 @@ alliance-work close --agent ID[,ID...] --reason TEXT
 
 Rules enforced by `server/authority.ts` and `server/runtime.ts`:
 
-- **Authority & anti-self-acceptance:** only the member's responsible owner chain, same-room HQ, or
-  the Human (terminal outside agent sessions, no `PASEO_AGENT_ID`) may accept, reject or close. No
-  agent may accept itself, and `supervisor`, `lens` and `peer` roles cannot decide acceptance.
+- **Authority & anti-self-acceptance:** only the member's responsible owner chain, same-room Director
+  (or legacy HQ), or the Human (terminal outside agent sessions, no `PASEO_AGENT_ID`) may accept,
+  reject or close. No agent may accept itself, and `supervisor`, `lens` and `peer` roles cannot
+  decide acceptance.
 - **Technical vs product scope:** Peer, Lens and Supervisor lanes close on technical acceptance
-  (`accept --report`). Lead and HQ lanes require product acceptance (`accept --report ... --product`)
-  or Human disposition.
+  (`accept --report`). Lead and Director/HQ lanes require product acceptance (`accept --report ...
+  --product`) or Human disposition.
+- **Soft Accept Gate:** `accept --dry-run` (`members.accept_check`) and `accept` (`members.disposition`)
+  surface active `radarWarnings` for the candidate `(agentId, headSha)` without hard-blocking
+  `accept`, giving the owner/Human full visibility alongside Director timeline alert cards.
 - **Candidate & worktree binding:** `accept` verifies the `verify` report against the member's
   checkout (never a turn log), refuses mid-turn or stale candidates, and automatically resolves a
   verified Git worktree belonging to the same canonical repository (`git-common-dir`, recording both
@@ -532,7 +576,7 @@ alliance-work accept --agent LEAD_ID --report /absolute/runtime/report.json --pr
 ```
 
 `--dry-run` evaluates every candidate, contributor and integration blocker without mutating state
-and prints `{ "dryRun": true, "ok": boolean, "blockers": [...] }` (nonzero exit if blocked).
+and prints `{ "dryRun": true, "ok": boolean, "blockers": [...], "radarWarnings"?: [...] }` (nonzero exit if blocked; `radarWarnings` are non-blocking soft gate findings).
 Product acceptance checks that all accepted direct children contributed cleanly to the final
 candidate (each Git contributor runs `verify --base BASE_SHA`; use `--integration PLAN.json` for
 squash, cherry-pick, copied files or non-code reviews).
@@ -589,11 +633,29 @@ time (persisting through compaction) with strict layer separation and hard word 
 
 | Role | Layers loaded | Word budget |
 | --- | --- | ---: |
-| `hq` | Ownership + 12 Engineering Laws + Operating Contract + Owner Duties + `hq.md` (+ `model-routing.md`) | ≤ 2200 |
-| `lead` | Ownership + 12 Engineering Laws + Operating Contract + Owner Duties + `lead.md` (+ `model-routing.md`) | ≤ 2200 |
-| `supervisor` | Ownership + 12 Engineering Laws + Operating Contract + Owner Duties + `supervisor.md` | ≤ 1950 |
+| `director` | Ownership + 12 Engineering Laws + Operating Contract + Owner Duties + `director.md` (+ `model-routing.md`) | ≤ 2400 |
+| `hq` *(legacy alias)* | Ownership + 12 Engineering Laws + Operating Contract + Owner Duties + `hq.md` (+ `model-routing.md`) | ≤ 2400 |
+| `lead` | Ownership + 12 Engineering Laws + Operating Contract + Owner Duties + `lead.md` (+ `model-routing.md`) | ≤ 2300 |
+| `supervisor` | Ownership + 12 Engineering Laws + Operating Contract + Owner Duties + `supervisor.md` | ≤ 2100 |
 | `peer` | Ownership + 12 Engineering Laws + Operating Contract + `peer.md` (no Owner Duties) | ≤ 1200 |
 | `lens` | Ownership + 12 Engineering Laws + `lens.md` (unframed: no Operating Contract, no Owner Duties, no Lessons) | ≤ 1000 |
+
+### Human Communication Contract and report directory
+
+`room/roles/director.md` (and backwards-compatible `room/roles/hq.md`) enforces strict anti-bloat
+reporting rules for every reply from Director/HQ to the Human:
+
+- **Maximum 10 lines, 3 core questions only:** every report to the Human is at most **10 lines** and
+  answers only (1) **Status** (`Done` / `Blocked` / `In Progress`), (2) **Verification result**
+  (test pass/fail, measured metrics), and (3) **Decision / action needed from Human** (if any).
+- **No raw hashes or verbose excuses:** dumping raw hashes (`commit hash`, `AST ID`, telemetry IDs,
+  raw SHA-1/SHA-256) is forbidden unless the Human explicitly asks with `--verbose` or a debug
+  command; verbose self-justifications ("cosplay giải trình dài dòng") and trivial step enumeration
+  are forbidden.
+- **Dedicated report storage:** Alliance provisions `<allianceHome>/reports/` (`~/.alliance-work/reports/`,
+  mode `0700`, exposed via `ALLIANCE_REPORTS_DIR` and room instructions). Deep technical details,
+  diffs, hashes and command logs are written to `.alliance-work/reports/<report>.md`, with only a
+  short path/link returned to the Human.
 
 `room/policies/owner-duties.md` embeds:
 
@@ -615,36 +677,54 @@ Peer lanes are split by **domain and outcome**, never by file fences ("only touc
 Peer touches every layer its domain requires (core, CLI, docs, cross-layer tests), and Lead resolves
 merge conflicts at integration.
 
-`server/role-gate.ts` enforces creation invariants on `agent.open.before` (`reason === "create"`):
+`server/role-gate.ts` enforces hierarchy, singleton and creation invariants on `agent.open.before`
+(`reason === "create"`):
 
-- **Supervisor creates nothing:** any creation attempt by a Supervisor is refused.
-- **HQ workspace reservation:** non-HQ roles cannot be created in directories listed under `"hq"` in
-  `<home>/hq-workspaces.json` (`{"hq": ["/abs/dir"], "exempt": ["/abs/dir"]}`; `exempt` wins).
+- **Topology & legacy `hq` compatibility:** standard hierarchy is
+  `Human <-> Director (~/.alliance-work) -> Lead (1 per repo) -> Peer/Lens (in worktree)`.
+  Canonical root coordinator profiles use `alliance-<harness>-director`; persisted legacy `hq`
+  rooms, SQLite records, account pools, routing files and `alliance-<harness>-hq` providers remain
+  supported seamlessly as backwards-compatible aliases of `director`.
+- **Singleton Director guard:** refuses spawning a second live (unarchived) `director` (or legacy
+  `hq`) while one live Director/HQ already exists globally—naming the active Director ID so callers
+  reuse or archive it.
+- **Singleton per-repo Lead guard:** refuses spawning a second live (unarchived) `lead` for the same
+  canonical Git repository or project root—naming the active Lead ID so callers reuse or archive it.
+- **Supervisor creates nothing:** any creation attempt by a Supervisor is refused, and Supervisors
+  are never auto-spawned.
+- **Director/HQ workspace reservation:** non-coordinator roles cannot be created in directories
+  listed under `"hq"` in `<home>/hq-workspaces.json` (`{"hq": ["/abs/dir"], "exempt": ["/abs/dir"]}`;
+  `exempt` wins).
 - **One writer per checkout:** a Lead may delegate to one Peer in its own checkout, but spawning a
   second concurrent active writable `lead`/`peer` in the same checkout is refused. Use Paseo
   `create_workspace` (`isolation: "worktree"`) or `paseo agent run --new-workspace local` for
   isolated git worktrees. Read-only `lens` and `supervisor` sessions may share any checkout.
 - **Non-Alliance children & no-approval mode:** children spawned by Alliance members on non-Alliance
-  providers (`claude/...`, `codex/...`) are refused. Every role except `hq` launches in its
-  harness's no-approval mode (`claude: bypassPermissions`, `codex: full-access`, `devin: bypass`);
-  `hq` keeps the Human's chosen mode.
+  providers (`claude/...`, `codex/...`) are refused. Every role except `director` / `hq` launches in
+  its harness's no-approval mode (`claude: bypassPermissions`, `codex: full-access`, `devin: bypass`,
+  `agy: auto`); `director` / `hq` keeps the Human's chosen mode.
 
 ### Safe Workflow Maintainer Supervisor and lessons
 
-The optional **Supervisor** owns **0% product business logic**: it creates zero agents, never edits
-product code, never switches/resets product checkouts and never decides acceptance. It:
+The on-demand **Supervisor** owns **0% product business logic**: it is **never auto-spawned**,
+creates zero agents, never edits product code, never switches/resets product checkouts, never
+decides acceptance, and **never steers** Lead, Peer or Lens. Continuous 24/7 monitoring is handled
+by the embedded Radar plugin; spawn a Supervisor explicitly when you need deep investigation or
+workflow maintenance:
 
-- Acts on Watcher/Observer anomaly digests (`rework >= 3`, stalls, deadlocks, compactions ≥ 2,
-  quota/sign-in holds, effort drops, approval timeouts, same-checkout collisions).
-- Conducts **post-sprint audits—including green sprints** when requested by Human or HQ—using
-  `alliance-friction` to uncover silent blind spots (`SHIM_FENCE`, proxy passes, skipped cross-layer
-  tests/docs, ceremony bloat) and assign **`keep` / `simplify` / `remove`** verdicts to every
-  workflow mechanism.
+- Reads the Radar plugin ledger (`<allianceHome>/rooms/<roomId>/radar/events.jsonl`) alongside
+  primary assignments, commits, diffs and verify reports using `alliance-room-radar`,
+  `alliance-decision-radar` and `alliance-friction`.
+- Conducts **post-sprint audits—including green sprints** when requested by Human or Director/HQ—to
+  uncover silent blind spots (`SHIM_FENCE`, proxy passes, skipped cross-layer tests/docs, ceremony
+  bloat) and assign **`keep` / `simplify` / `remove`** verdicts to every workflow mechanism.
+- Reports structured, evidence-bound findings **only up to Director** (or legacy HQ) and stays
+  silent when clean (`evidence_bound_verdict` + `signal_only_escalation`).
 - Prepares **reversible workflow PRs** for `.alliance/skills`, workflow prompts, templates or
-  orchestration tooling in an **isolated branch/worktree** for Human/HQ review before merge or
+  orchestration tooling in an **isolated branch/worktree** for Human/Director review before merge or
   reload.
 - Records durable lessons once (merging duplicates) in `<repo>/.alliance/lessons.md` and cross-repo
-  host/harness traps in `<home>/lessons.md`. Fresh `hq` sessions load up to 300 words and
+  host/harness traps in `<home>/lessons.md`. Fresh `director`/`hq` sessions load up to 300 words and
   `lead`/`peer`/`supervisor` up to 600 words as fenced untrusted data (entries with `repeats: N`
   ≥ 2 first, then newest; `lens` loads none; symlinks or files > 256 KiB are skipped cleanly).
 
@@ -652,12 +732,16 @@ product code, never switches/resets product checkouts and never decides acceptan
 
 Each role receives a strict Paseo MCP tool allowlist (`shared/role-tools.mjs`):
 
-- **HQ & Lead (11 tools):** `archive_agent`, `cancel_agent`, `create_agent`, `create_workspace`,
-  `get_agent_activity`, `get_agent_status`, `list_agents`, `list_models`, `list_providers`,
-  `respond_to_permission`, `send_agent_prompt`. (`update_agent` and `rename_workspace` stay
-  excluded.)
-- **Supervisor (4 tools):** `get_agent_activity`, `get_agent_status`, `list_agents`,
-  `send_agent_prompt`.
+- **Director / HQ & Lead (11 tools):** `archive_agent`, `cancel_agent`, `create_agent`,
+  `create_workspace`, `get_agent_activity`, `get_agent_status`, `list_agents`, `list_models`,
+  `list_providers`, `respond_to_permission`, `send_agent_prompt`. (`update_agent` and
+  `rename_workspace` stay excluded.)
+- **Supervisor (15 read-only tools — zero worker steering):** `capture_terminal`,
+  `get_agent_activity`, `get_agent_status`, `inspect_schedule`, `list_agents`, `list_hosts`,
+  `list_models`, `list_pending_permissions`, `list_profiles`, `list_providers`, `list_schedules`,
+  `list_terminals`, `list_workspace_scripts`, `list_workspaces`, `schedule_logs`.
+  (`send_agent_prompt` is excluded; `alliance-work tell` allows Supervisor to report only up to
+  Director/HQ.)
 - **Peer (1 tool):** `send_agent_prompt`.
 - **Lens (0 tools):** no Paseo MCP endpoint is attached.
 
@@ -677,14 +761,14 @@ counts active Paseo peers (excluding itself and Supervisor).
 Owners choose any model and effort present in the target role's live catalog (subject to AGY's
 Gemini-only policy; invalid IDs/efforts are refused). Omitted model uses the harness's configured
 `economical` preference list from `routing.json` before falling back to `economicalModel` in
-`shared/model-rules.mjs`. Omitted effort defaults to `high` for `hq`, `lead` and `lens` when
-offered (AGY encodes effort in its model ID); dropping `hq` or `lead` below `high` surfaces an
-`effortWarning` in `status`, the Rooms UI, regrounding and Observer anomalies.
+`shared/model-rules.mjs`. Omitted effort defaults to `high` for `director`, `hq`, `lead` and `lens`
+when offered (AGY encodes effort in its model ID); dropping `director`, `hq` or `lead` below `high`
+surfaces an `effortWarning` in `status`, the Rooms UI, regrounding and Observer anomalies.
 
 Structured three-layer routing lives in `<home>/routing.json` (guidance, not a hard limit; install
 seeds it from `room/routing.json` only when absent and updates never overwrite it). Each capability
 tier (`orchestrate`, `code-standard`, `code-hard`, `review-correctness`, `review-architecture`,
-`review-challenge`, `mechanical`) declares an ordered fallback chain of `{ harness, model, effort? }`
+`review-challenge`, `radar`, `mechanical`) declares an ordered fallback chain of `{ harness, model, effort? }`
 entries plus optional `effortFloor`, `count`, and `crossFamily` diversity:
 
 - **Live-filtered & quota-aware resolution:** when opening HQ/Lead (or running
@@ -733,9 +817,11 @@ per Git worktree) via versioned `<repo>/.alliance/skills.json`:
 - `skills`: array of `.agents/skills/<name>` paths (`[]` disables all project skills while keeping
   their files on disk).
 - `disabledBundled` (optional): bundled playbook names from `room/skills.json` to disable for this
-  project. The five bundled playbooks are `alliance-test-audit` (`lead`, `peer`, `lens`),
-  `alliance-blast-radius` (`lead`, `peer`, `lens`), `alliance-write-brief` (`hq`, `lead`),
-  `alliance-lens` (`hq`, `lead`) and `alliance-friction` (`hq`, `supervisor`).
+  project. The seven bundled playbooks are `alliance-test-audit` (`lead`, `peer`, `lens`),
+  `alliance-blast-radius` (`lead`, `peer`, `lens`), `alliance-write-brief` (`director`, `hq`, `lead`),
+  `alliance-lens` (`director`, `hq`, `lead`), `alliance-friction` (`director`, `hq`, `supervisor`),
+  `alliance-room-radar` (`director`, `hq`, `supervisor`, `lead`), and `alliance-decision-radar`
+  (`director`, `hq`, `supervisor`, `lead`, `lens`).
 
 The `skills.read` and `skills.save` plugin RPCs validate manifests with a project lock
 (`.alliance/.skills-lock`), content revision hash and automatic backups in
@@ -823,5 +909,5 @@ harness, disposable Paseo maintenance and real-model handback checks remain loca
 immutable. To dispatch manually:
 
 ```sh
-gh workflow run release.yml --repo haohao3k/alliance-work --ref main -f tag=v0.3.1
+gh workflow run release.yml --repo haohao3k/alliance-work --ref main -f tag=v0.3.2
 ```

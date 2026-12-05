@@ -8,18 +8,32 @@ export const bundledSkills = [
       "Use before handing back or reviewing a change to shared code. Finds what it breaks beyond the diff and proves the fact its safety depends on by running code.",
   },
   {
-    name: "alliance-friction",
-    roles: ["hq", "supervisor"],
+    name: "alliance-decision-radar",
+    roles: ["director", "hq", "supervisor", "lead", "lens"],
     source: "Alliance",
     description:
-      "Use when you are the Supervisor woken by an anomaly or conducting a post-sprint workflow audit, or when HQ reviews an escalation. Verifies breaches and silent blind spots from primary records, recommends or prepares safe workflow fixes, and prunes unnecessary ceremony.",
+      "Evaluate candidate code diffs and artifacts against the 11-check Decision-Radar DIFF_CODE rubric (8 original + 3 extensions) and 2 evidence-bound, signal-only operating invariants.",
+  },
+  {
+    name: "alliance-friction",
+    roles: ["director", "hq", "supervisor"],
+    source: "Alliance",
+    description:
+      "Use when you are an on-demand Supervisor conducting a post-sprint or Radar-ledger workflow audit, or when Director/HQ reviews an escalation. Reads radar/events.jsonl and primary records, reports only to Director/HQ with zero worker steering, writes lessons, and prunes ceremony.",
   },
   {
     name: "alliance-lens",
-    roles: ["hq", "lead"],
+    roles: ["director", "hq", "lead"],
     source: "Alliance",
     description:
       "Use when the Human asks for a challenge, critique or rebuttal, when a named unresolved decision needs independent read-only judgment, or a broad bug hunt on an immutable candidate is warranted by a high-risk boundary. A challenge takes two Lenses on different model families.",
+  },
+  {
+    name: "alliance-room-radar",
+    roles: ["director", "hq", "supervisor", "lead"],
+    source: "Alliance",
+    description:
+      "Evaluate multi-agent room briefs, live scans, and handbacks against the 20-check Room-Radar rubric (15 original + 5 extensions) and 2 evidence-bound, signal-only operating invariants.",
   },
   {
     name: "alliance-test-audit",
@@ -30,7 +44,7 @@ export const bundledSkills = [
   },
   {
     name: "alliance-write-brief",
-    roles: ["hq", "lead"],
+    roles: ["director", "hq", "lead"],
     source: "Alliance",
     description:
       "Use when delegating a workstream or subtask, when its direction changes, or when a decision must go to the Human. Writes the contract and ownership brief and leaves implementation choices to the recipient.",

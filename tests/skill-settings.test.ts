@@ -116,8 +116,29 @@ test("bundled catalog exposes role scope and project changes preserve bundled to
   const root = await temporary("bundled-toggle-");
   const entry = await skill(root, "design");
   let state = await projectSkillSettings(root);
-  assert.deepEqual(state.bundled.find((s) => s.name === "alliance-write-brief")?.roles, ["hq", "lead"]);
-  assert.deepEqual(state.bundled.find((s) => s.name === "alliance-friction")?.roles, ["hq", "supervisor"]);
+  assert.deepEqual(state.bundled.find((s) => s.name === "alliance-write-brief")?.roles, [
+    "director",
+    "hq",
+    "lead",
+  ]);
+  assert.deepEqual(state.bundled.find((s) => s.name === "alliance-friction")?.roles, [
+    "director",
+    "hq",
+    "supervisor",
+  ]);
+  assert.deepEqual(state.bundled.find((s) => s.name === "alliance-room-radar")?.roles, [
+    "director",
+    "hq",
+    "supervisor",
+    "lead",
+  ]);
+  assert.deepEqual(state.bundled.find((s) => s.name === "alliance-decision-radar")?.roles, [
+    "director",
+    "hq",
+    "supervisor",
+    "lead",
+    "lens",
+  ]);
   state = await saveProjectSkills(root, [], state.revision, ["alliance-test-audit"]);
   const offDigest = (await projectSkills(root)).digest;
   await registerSkill(root, entry);

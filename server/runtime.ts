@@ -12,6 +12,7 @@ import type { z } from "zod";
 import {
   Acceptance,
   type HandbackPhaseName,
+  isDirectorRole,
   type memberLaunch,
   ProductAcceptance,
   type RoleName,
@@ -27,6 +28,7 @@ import {
   workspaceTitle,
 } from "../shared/naming";
 import { deliverable, harnessOf, responsibleOwner } from "../shared/operations";
+import { isWorkerRole } from "../shared/radar-contracts";
 import type { ChooseAccount } from "./account-open";
 import { chooseAccount, eligibleAccounts, readPools } from "./account-pools";
 import { AccountSweep } from "./account-sweep";
@@ -69,6 +71,9 @@ import { assertNoLinks, verifyProfile } from "./profile-integrity.mjs";
 import { skillCatalog } from "./project-skills.mjs";
 import { providerSignIn, SignIn } from "./provider-signin";
 import { createQuotaReader } from "./quota-readers";
+import { RadarEngine, type TimelineEntryLike } from "./radar-engine";
+import type { RadarJudgeRunner } from "./radar-judge";
+import { singletonCreationRefusal } from "./role-gate";
 import {
   buildEffectiveRoutingPrompt,
   evaluateRoutingState,
@@ -103,7 +108,7 @@ interface Manifest {
   profiles: Record<string, Profile>;
 }
 
-const VALID_ROLES = new Set<string>(["hq", "supervisor", "lead", "peer", "lens"]);
+const VALID_ROLES = new Set<string>(["director", "hq", "supervisor", "lead", "peer", "lens"]);
 const VALID_HARNESSES = new Set<string>(["codex", "claude", "pi", "devin", "agy"]);
 
 export function allianceProvider(provider: string): { harness: string; role: RoleName; id: string } | null {
@@ -265,12 +270,15 @@ function ownerState(
 
 export class AllianceRuntime {
   readonly home: string;
+  readonly reportsDir: string;
   store!: RoomStore;
   obligations!: Obligations;
   watcher!: AllianceWatcher;
+  radar!: RadarEngine;
   claudeSwitch!: ClaudeSwitch;
   accountSweep!: AccountSweep;
   private signInTracker?: SignIn;
+  private pendingRadarJudgeRunner?: RadarJudgeRunner | null;
   private routingCatalogCache = new RoutingCatalogCache();
 
   get signIn() {
@@ -286,14 +294,13 @@ export class AllianceRuntime {
   readonly eligible = eligibleAccounts;
   readonly explicitBinding = async (input: { harness: string; roomId?: string; role?: string }) => {
     const { bindings } = await readPools(this.home);
-    const own = bindings
-      .filter((b) => b.origin !== "legacy-pin" && b.harness === input.harness)
-      .find(
-        (b) =>
-          (b.scope.kind === "room" && b.scope.id === input.roomId) ||
-          (b.scope.kind === "role" && b.scope.role === input.role) ||
-          b.scope.kind === "host",
-      );
+    const mine = bindings.filter((b) => b.origin !== "legacy-pin" && b.harness === input.harness);
+    const alias = input.role === "director" ? "hq" : input.role === "hq" ? "director" : undefined;
+    const own =
+      (input.roomId ? mine.find((b) => b.scope.kind === "room" && b.scope.id === input.roomId) : undefined) ??
+      (input.role ? mine.find((b) => b.scope.kind === "role" && b.scope.role === input.role) : undefined) ??
+      (alias ? mine.find((b) => b.scope.kind === "role" && b.scope.role === alias) : undefined) ??
+      mine.find((b) => b.scope.kind === "host");
     return own?.accounts.length ? own.accounts : null;
   };
   readonly configured = async (harness: string) =>
@@ -322,10 +329,16 @@ export class AllianceRuntime {
     private connect: ConnectDaemon = connectDaemon,
   ) {
     this.home = resolve(home || process.env.ALLIANCE_WORK_HOME || join(homedir(), ".alliance-work"));
+    this.reportsDir = join(this.home, "reports");
   }
 
   setPluginApi(api: PaseoApi) {
     this.pluginApi = api;
+  }
+
+  setRadarJudgeRunner(runner: RadarJudgeRunner | null | undefined) {
+    this.pendingRadarJudgeRunner = runner ?? null;
+    this.radar?.setJudgeRunner(runner ?? null);
   }
 
   async ready() {
@@ -333,8 +346,25 @@ export class AllianceRuntime {
     this.manifest = JSON.parse(await readFile(join(this.home, "profiles.json"), "utf8"));
     if (this.manifest.home !== this.home) throw new Error("Alliance manifest belongs to another home");
     this.store = new RoomStore(this.home);
+    if (!this.store.readOnly) {
+      await noLinks(this.reportsDir);
+      await mkdir(this.reportsDir, { recursive: true, mode: 0o700 });
+    }
     this.obligations = new Obligations(this.store);
-    this.watcher = new AllianceWatcher(this.store);
+    this.radar = new RadarEngine(this.store, {
+      home: this.home,
+      root: this.manifest.root,
+      manifest: this.manifest,
+      judgeRunner: this.pendingRadarJudgeRunner,
+    });
+    this.watcher = new AllianceWatcher(this.store, undefined, {
+      onAnomaly: (event) => {
+        void this.radar
+          .handleActivityAnomaly(event, this.pluginApi ?? this.sweepClient ?? null)
+          .catch(() => undefined);
+      },
+      radarAlerts: (agentId) => this.radar.pendingAlerts(agentId),
+    });
     this.claudeSwitch = new ClaudeSwitch(this.home, this.store, undefined, undefined, async (member) => {
       const selection = await this.choose({
         home: this.home,
@@ -466,10 +496,20 @@ export class AllianceRuntime {
     );
   }
 
+  private profileFor(identity: { harness: string; role: RoleName; id: string }): Profile | undefined {
+    const aliasId =
+      identity.role === "director"
+        ? `${identity.harness}-hq`
+        : identity.role === "hq"
+          ? `${identity.harness}-director`
+          : null;
+    return this.manifest.profiles[identity.id] ?? (aliasId ? this.manifest.profiles[aliasId] : undefined);
+  }
+
   async profile(provider: string) {
     const identity = allianceProvider(provider);
     if (!identity) throw new Error(`Not an Alliance provider: ${provider}`);
-    const found = this.manifest.profiles[identity.id];
+    const found = this.profileFor(identity);
     if (!found) throw new Error(`Missing Alliance profile: ${identity.id}`);
     await verifyProfile(found);
     return found;
@@ -714,7 +754,8 @@ export class AllianceRuntime {
     const skills = skillCatalog(await effectiveSkills(cwd, profile));
     const sending = sendingRule(this.daemon);
     const lessons = await lessonsContext(room.cwd, profile.role, this.home);
-    const creates = profile.role === "hq" || profile.role === "lead";
+    const creates = isDirectorRole(profile.role) || profile.role === "lead";
+    const isDirector = isDirectorRole(profile.role);
     let routing = "";
     let exampleProvider = "alliance-codex-peer/gpt-6.2-sol";
     if (creates) {
@@ -730,7 +771,7 @@ export class AllianceRuntime {
       }
     }
     const naming = namingInstruction(profile.role);
-    return `# Current Alliance room\nRoom: ${room.id}\nTitle: ${room.title}\n${workspaceNamingInstruction}\nMission: ${room.mission || "Follow the Human's assignment in this conversation."}\nProject: ${room.cwd}\nDurable assignments and candidate reports/manifests: ${room.artifacts}\n${creates ? `Delegate on this host using native Paseo create_agent with native JSON arguments: { title, provider, initialPrompt, settings } (plus optional workspaceId from create_workspace for another repo or git worktree). Provider value is alias/model (e.g. ${exampleProvider}). Owner roles (hq and lead) have a "high" effort floor. ${naming}\n` : ""}${routing ? `\n${routing}\n` : ""}\nOnly the enabled skills listed below are selected for this runtime.\n${skills}\n\n${lessons ? `${lessons}\n\n` : ""}${cliLine(await this.cliCommand())} Use its handback/verify/accept/tell commands. Run --help for exact arguments.${sending ? `\n\n${sending}` : ""}`;
+    return `# Current Alliance room\nRoom: ${room.id}\nTitle: ${room.title}\n${workspaceNamingInstruction}\nMission: ${room.mission || "Follow the Human's assignment in this conversation."}\nProject: ${room.cwd}\nDurable assignments and candidate reports/manifests: ${room.artifacts}\n${isDirector ? `Deep technical reports directory for Human: ${this.reportsDir}\n` : ""}${creates ? `Delegate on this host using native Paseo create_agent with native JSON arguments: { title, provider, initialPrompt, settings } (plus optional workspaceId from create_workspace for another repo or git worktree). Provider value is alias/model (e.g. ${exampleProvider}). Owner roles (director and lead) have a "high" effort floor. ${naming}\n` : ""}${routing ? `\n${routing}\n` : ""}\nOnly the enabled skills listed below are selected for this runtime.\n${skills}\n\n${lessons ? `${lessons}\n\n` : ""}${cliLine(await this.cliCommand())} Use its handback/verify/accept/tell commands. Run --help for exact arguments.${sending ? `\n\n${sending}` : ""}`;
   }
 
   private syncAssignmentOwner(path: string, ownerId: string | null) {
@@ -797,6 +838,10 @@ export class AllianceRuntime {
     const previous = this.store.byLaunch(room.id, input.key);
     if (previous && previous.launchHash !== hash)
       throw new Error("Launch key already belongs to a different assignment");
+    if (!previous) {
+      const singleton = await singletonCreationRefusal({ provider, cwd: room.cwd }, paseo, this);
+      if (singleton) throw new Error(singleton);
+    }
     const selected = await this.selectModel(
       room.id,
       provider,
@@ -864,13 +909,26 @@ export class AllianceRuntime {
     return lines.join("\n");
   }
 
-  async tell(id: string, message: string, options: { interrupt?: boolean } = {}, paseo: PaseoApi) {
+  async tell(
+    id: string,
+    message: string,
+    options: { interrupt?: boolean; actorId?: string | null } = {},
+    paseo: PaseoApi,
+  ) {
     const trimmed = message.trim();
     if (!trimmed) throw new Error("Message cannot be empty");
     if (trimmed === "-")
       throw new Error('Refusing bare "-": pass a message string or use --file <path> instead of stdin.');
     const member = this.store.member(id);
     if (!member) throw new Error(`Unknown Alliance member: ${id}`);
+    if (options.actorId) {
+      const actor = this.store.member(options.actorId);
+      if (actor?.role === "supervisor" && !isDirectorRole(member.role)) {
+        throw new Error(
+          `Supervisor ${actor.id} is read-only and may only report to the Director; steering ${member.role} ${id} is forbidden.`,
+        );
+      }
+    }
     if (member.archivedAt)
       throw new Error(`Member ${id} is archived; hand off or start a fresh session instead of messaging it.`);
     if (member.cwd) {
@@ -898,7 +956,13 @@ export class AllianceRuntime {
     return { sent: true as const, mode };
   }
 
-  async handback(id: string, phase: HandbackPhaseName, reason: string, actorId: string | null | undefined) {
+  async handback(
+    id: string,
+    phase: HandbackPhaseName,
+    reason: string,
+    actorId: string | null | undefined,
+    paseo?: PaseoApi,
+  ) {
     if (actorId === undefined)
       throw new Error(
         `This Alliance CLI does not identify who is recording handback. Run with: ${(await this.cliCommand()).command}`,
@@ -911,6 +975,18 @@ export class AllianceRuntime {
       handbackAt: now,
       ...(phase === "active" ? { humanEscalation: undefined, quiescentReminder: undefined } : {}),
     });
+    if (phase === "review") {
+      const latest = this.store.member(id);
+      await this.radar
+        ?.evaluateHandback({
+          agentId: id,
+          turnId: latest?.lastTurnId ?? null,
+          phase,
+          handbackReason: reason,
+          paseo: paseo ?? this.pluginApi ?? this.sweepClient ?? null,
+        })
+        .catch(() => undefined);
+    }
     return { saved: true as const, phase, reason, at: now };
   }
 
@@ -974,9 +1050,12 @@ export class AllianceRuntime {
     if (!this.store.member(agent.id)) await this.bind(agent);
     const member = this.store.member(agent.id);
     if (!member) return;
+    const isFirstTurn = !member.lastTurnId && !member.turnStartedAt;
     const now = Date.now();
     this.store.updateMember(agent.id, newTurn(turnId, now));
     this.watcher?.activity.noteTurnStarted(agent.id, turnId, now);
+    let liveEffort: string | undefined;
+    let liveModel: string | undefined;
     if (paseo) {
       const live = await paseo.agents
         .ref(agent.id)
@@ -985,6 +1064,8 @@ export class AllianceRuntime {
         .catch(() => null);
       const effort = live?.effectiveThinkingOptionId ?? undefined;
       const model = live?.runtimeInfo?.model ?? live?.model ?? member.launchModel ?? member.provider;
+      liveEffort = effort;
+      liveModel = model;
       if (effort && isBelowEffortFloor(member.role, effort)) {
         const message = effortFloorNotice(member.role, model, effort);
         this.store.updateMember(agent.id, {
@@ -1000,6 +1081,17 @@ export class AllianceRuntime {
         this.store.updateMember(agent.id, { effortWarning: undefined });
       }
     }
+    if (isFirstTurn && isWorkerRole(member.role)) {
+      await this.radar
+        ?.evaluateBrief({
+          agentId: agent.id,
+          turnId,
+          paseo: paseo ?? this.pluginApi ?? this.sweepClient ?? null,
+          liveEffort,
+          liveModel,
+        })
+        .catch(() => undefined);
+    }
   }
 
   async endTurn(agent: MemberAgent, turnId: string | null, outcome: PluginTurnOutcome, paseo?: PaseoApi) {
@@ -1012,6 +1104,7 @@ export class AllianceRuntime {
     let compactionsSeen = 0;
     let sawAssistantContent = false;
     let firstPromptText: string | null = null;
+    let timelineEntries: TimelineEntryLike[] = [];
     if (paseo) {
       try {
         const ref = paseo.agents.ref(agent.id);
@@ -1021,6 +1114,7 @@ export class AllianceRuntime {
           projection: "canonical",
         });
         if (!page.error && !page.gap) {
+          timelineEntries = page.entries as TimelineEntryLike[];
           for (const entry of page.entries) {
             if (turnId && entry.turnId && entry.turnId !== turnId) continue;
             const item = entry.item as { type?: string; text?: string };
@@ -1075,6 +1169,19 @@ export class AllianceRuntime {
         limited: undefined,
         lastSuccessfulTurn: { endedAt: now, provider: member.provider, model: member.launchModel },
       });
+      const latest = this.store.member(agent.id);
+      if (latest && (isWorkerRole(latest.role) || (isDirectorRole(latest.role) && !empty))) {
+        await this.radar
+          ?.evaluateHandback({
+            agentId: agent.id,
+            turnId: turnId ?? latest.lastTurnId ?? null,
+            phase: latest.handbackPhase ?? "active",
+            handbackReason: latest.handbackReason ?? null,
+            paseo: paseo ?? this.pluginApi ?? this.sweepClient ?? null,
+            timelineEntries,
+          })
+          .catch(() => undefined);
+      }
       return;
     }
 
@@ -1120,7 +1227,7 @@ export class AllianceRuntime {
   private async repairCodexThread(agent: MemberAgent, error: string, paseo?: PaseoApi) {
     const member = this.store.member(agent.id);
     const identity = allianceProvider(agent.provider);
-    const profile = identity && this.manifest.profiles[identity.id];
+    const profile = identity ? this.profileFor(identity) : undefined;
     if (!member || !profile) return;
     const item = failedItemId(error);
     const rollout =
@@ -1366,6 +1473,7 @@ export class AllianceRuntime {
     let verificationArtifact: { path: string; digest: string } | undefined;
     let contributors: ReturnType<typeof acceptedContributors> = [];
     let contributorsStamp = "";
+    let radarWarnings: string[] = [];
 
     if (decision === "accepted") {
       const blockers: string[] = [];
@@ -1476,12 +1584,24 @@ export class AllianceRuntime {
       }
 
       const uniqueBlockers = [...new Set(blockers)];
+      if (this.radar && (options.dryRun || uniqueBlockers.length === 0)) {
+        const softGate = await this.radar
+          .evaluateAcceptSoftGate({
+            agentId: id,
+            checkout,
+            candidate,
+            paseo: paseo ?? this.pluginApi ?? this.sweepClient ?? null,
+          })
+          .catch(() => null);
+        radarWarnings = softGate?.warnings ?? [];
+      }
       if (options.dryRun) {
         return {
           saved: false as const,
           dryRun: true as const,
           ok: uniqueBlockers.length === 0,
           blockers: uniqueBlockers,
+          ...(radarWarnings.length ? { radarWarnings } : {}),
         };
       }
       if (uniqueBlockers.length > 0) {
@@ -1595,10 +1715,15 @@ export class AllianceRuntime {
       }
     }
 
-    const warning =
+    const rejectionWarning =
       decision === "rejected" && !options.rework && !options.park
         ? `Rejection recorded without --rework: ${id} was NOT woken and stays idle until you pass --rework TEXT, run alliance-work tell, or close the lane.`
         : undefined;
+    const radarWarning =
+      decision === "accepted" && radarWarnings.length > 0
+        ? `Radar soft accept gate surfaced ${radarWarnings.length} finding(s) (non-blocking): ${radarWarnings.slice(0, 3).join(" | ")}`
+        : undefined;
+    const warning = [rejectionWarning, radarWarning].filter(Boolean).join("\n") || undefined;
 
     return {
       saved: true as const,
@@ -1606,6 +1731,7 @@ export class AllianceRuntime {
       decidedBy: actorId,
       ...(delivered ? { rework: delivered } : {}),
       ...(warning ? { warning } : {}),
+      ...(radarWarnings.length ? { radarWarnings } : {}),
     };
   }
 
@@ -1614,6 +1740,7 @@ export class AllianceRuntime {
     clearTimeout(this.sweepTimer);
     await this.watcher?.stop();
     await this.sweepRound;
+    await this.radar?.close();
     await this.sweepClient?.close();
     this.store?.close();
   }

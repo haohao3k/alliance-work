@@ -3,8 +3,10 @@
   "skills": {
     "alliance-test-audit": ["lead", "peer", "lens"],
     "alliance-blast-radius": ["lead", "peer", "lens"],
-    "alliance-write-brief": ["hq", "lead"],
-    "alliance-lens": ["hq", "lead"],
-    "alliance-friction": ["hq", "supervisor"]
+    "alliance-write-brief": ["director", "hq", "lead"],
+    "alliance-lens": ["director", "hq", "lead"],
+    "alliance-friction": ["director", "hq", "supervisor"],
+    "alliance-room-radar": ["director", "hq", "supervisor", "lead"],
+    "alliance-decision-radar": ["director", "hq", "supervisor", "lead", "lens"]
   }
 }

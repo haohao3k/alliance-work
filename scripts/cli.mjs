@@ -157,7 +157,7 @@ Coordination:
   alliance-work members owner --agent ID --owner ID|Human --revision N --evidence FILE
   alliance-work models show [--refresh] [--json]
   alliance-work models doctor [--json]
-  alliance-work route resolve --tier TIER [--role hq|supervisor|lead|peer|lens] [--refresh] [--json]
+  alliance-work route resolve --tier TIER [--role director|hq|supervisor|lead|peer|lens] [--refresh] [--json]
   alliance-work scratch clean [SUBPATH]
 
 Operations & Auth (Human):
@@ -165,7 +165,7 @@ Operations & Auth (Human):
   alliance-work setup [--refresh]
   alliance-work doctor
   alliance-work auth status | auth codex --from ~/.codex | auth codex --separate | auth agy --from /abs/token-path
-  alliance-work login <codex|claude|pi|devin|agy> <hq|supervisor|lead|peer|lens>
+  alliance-work login <codex|claude|pi|devin|agy> <director|hq|supervisor|lead|peer|lens>
   alliance-work accounts import|status|select|set-passphrase|gate ...
   alliance-work update [--check] [--wait-idle MIN [--hold]] [--bundle DIR]
   alliance-work deploy --host H [--wait-idle MIN [--hold]] [--detach] [--remember]
@@ -360,6 +360,7 @@ try {
         await client.invokePluginRpc("alliance-work", "members.tell", {
           agentId: targetId,
           message,
+          actorId: caller(),
           ...(flags["--interrupt"] ? { interrupt: true } : {}),
         }),
       );
@@ -546,7 +547,7 @@ try {
   } else if (command === "route") {
     if (positional[1] !== "resolve" || !flags["--tier"])
       throw new Error(
-        "Usage: alliance-work route resolve --tier TIER [--role hq|supervisor|lead|peer|lens] [--refresh] [--json]",
+        "Usage: alliance-work route resolve --tier TIER [--role director|hq|supervisor|lead|peer|lens] [--refresh] [--json]",
       );
     const client = await daemonClient(home, "alliance-route");
     try {
@@ -615,7 +616,12 @@ try {
       };
       if (flags["--dry-run"]) {
         const result = await client.invokePluginRpc("alliance-work", "members.accept_check", payload);
-        output({ dryRun: true, ok: Boolean(result.ok), blockers: result.blockers ?? [] });
+        output({
+          dryRun: true,
+          ok: Boolean(result.ok),
+          blockers: result.blockers ?? [],
+          ...(result.radarWarnings?.length ? { radarWarnings: result.radarWarnings } : {}),
+        });
         if (!result.ok) process.exitCode = 1;
       } else {
         const result = await client.invokePluginRpc("alliance-work", "members.disposition", {
@@ -741,10 +747,10 @@ try {
     const [, harness, role] = positional;
     if (
       !["codex", "claude", "pi", "devin", "agy"].includes(harness) ||
-      !["hq", "supervisor", "lead", "peer", "lens"].includes(role)
+      !["director", "hq", "supervisor", "lead", "peer", "lens"].includes(role)
     )
       throw new Error(
-        "Usage: alliance-work login <codex|claude|pi|devin|agy> <hq|supervisor|lead|peer|lens>",
+        "Usage: alliance-work login <codex|claude|pi|devin|agy> <director|hq|supervisor|lead|peer|lens>",
       );
     run(
       process.execPath,

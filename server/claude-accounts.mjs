@@ -263,7 +263,8 @@ export async function selectProjectClaudeAccount(
 export function selectedClaudeAccount(config, role, roomId) {
   const projects = config.projects ?? {};
   const project = roomId && Object.hasOwn(projects, roomId) ? projects[roomId] : undefined;
-  return project ?? config.roles[role] ?? config.defaultAccount;
+  const alias = role === "director" ? "hq" : role === "hq" ? "director" : undefined;
+  return project ?? config.roles[role] ?? (alias ? config.roles[alias] : undefined) ?? config.defaultAccount;
 }
 
 /**

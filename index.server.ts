@@ -14,7 +14,7 @@ import { directorySuggestions } from "./server/directories";
 import { composeInstruction, effortFloorNotice } from "./server/instructions";
 import { nativeChildRefusal } from "./server/native-gate";
 import { openAccount } from "./server/open-accounts";
-import { memberCreationRefusal } from "./server/role-gate";
+import { memberCreationRefusal, singletonCreationRefusal } from "./server/role-gate";
 import { AllianceRuntime, allianceProvider } from "./server/runtime";
 import { scratchEnvironment } from "./server/scratch.mjs";
 import { projectSkillSettings, saveProjectSkills } from "./server/skill-settings.mjs";
@@ -45,6 +45,7 @@ import {
 import { allowedModel, isBelowEffortFloor, refusedModel } from "./shared/model-rules.mjs";
 import { agentTitle } from "./shared/naming";
 import { obligationAction, obligationAdd, obligationHistory, obligationList } from "./shared/obligations";
+import { radarEventsRead } from "./shared/radar-contracts";
 import { memberMode } from "./shared/role-tools.mjs";
 import { routingRead, routingReset, routingResolve, routingSave } from "./shared/routing-contracts";
 import { skillsRead, skillsSave } from "./shared/skill-contracts";
@@ -144,11 +145,19 @@ export default function contribute(server: PluginServerContext) {
 
   // Coordination: tell, handback, rooms, members, acceptance (zero LLM timer polling)
   server.handle(memberTell, async (input, { paseo }) =>
-    (await get(paseo)).tell(input.agentId, input.message, { interrupt: input.interrupt }, paseo),
+    (await get(paseo)).tell(
+      input.agentId,
+      input.message,
+      { interrupt: input.interrupt, actorId: input.actorId },
+      paseo,
+    ),
   );
-  server.handle(memberHandback, async (input) =>
-    (await get()).handback(input.agentId, input.phase, input.reason, input.actorId),
+  server.handle(memberHandback, async (input, { paseo }) =>
+    (await get(paseo)).handback(input.agentId, input.phase, input.reason, input.actorId, paseo),
   );
+  server.handle(radarEventsRead, async ({ roomId, agentId, limit }) => ({
+    events: await (await get()).radar.readEvents(roomId, { agentId, limit }),
+  }));
   server.handle(memberOwner, async (input, { paseo }) =>
     (await get(paseo)).changeMemberOwner(input.agentId, input.ownerId, input.revision, input.evidence, paseo),
   );
@@ -218,6 +227,7 @@ export default function contribute(server: PluginServerContext) {
       dryRun: true as const,
       ok: Boolean(res.ok),
       blockers: res.blockers ?? [],
+      ...(res.radarWarnings?.length ? { radarWarnings: res.radarWarnings } : {}),
     };
   });
 
@@ -226,6 +236,12 @@ export default function contribute(server: PluginServerContext) {
     const member = allianceProvider(request.config.provider);
     if (!member) return;
     const instance = await get(paseo);
+    const singletonRefusal = await singletonCreationRefusal(
+      { provider: request.config.provider, cwd: request.config.cwd },
+      paseo,
+      instance,
+    );
+    if (singletonRefusal) throw new Error(singletonRefusal);
     const instruction = await instance.instruction(request.config.provider, request.config.cwd, paseo);
     const room = await instance.roomFor(request.config.cwd);
     const selected = await instance.selectModel(
@@ -325,6 +341,7 @@ export default function contribute(server: PluginServerContext) {
         ...account?.env,
         ALLIANCE_ACCOUNT_NOTICE: account?.switched?.text ?? "",
         ALLIANCE_WORK_HOME: instance.home,
+        ALLIANCE_REPORTS_DIR: instance.reportsDir,
         ALLIANCE_ROLE: profile.role,
         ALLIANCE_ARTIFACTS: room.artifacts,
         ALLIANCE_ASSIGNMENT: member?.assignment ?? "",

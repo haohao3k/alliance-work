@@ -29,7 +29,7 @@ export const codexIsolationFeatures = {
   remote_plugin: false,
   tool_suggest: false,
 };
-export const roles = ["hq", "supervisor", "lead", "peer", "lens"];
+export const roles = ["director", "hq", "supervisor", "lead", "peer", "lens"];
 export const harnesses = ["codex", "claude", "pi"];
 export const projectRoot = fileURLToPath(new URL("../", import.meta.url));
 /** @typedef {{harness:string,role:string,home:string,osHome:string,executable:string,files:Record<string,string>,skillDirectories:string[],skillEntries:string[],extensionPaths:string[]}} Profile */
@@ -241,18 +241,27 @@ export async function prepareProfiles({ home, executables, isolatedRoot = undefi
           profile.skillEntries.push(entry);
         }
       }
-      const roleText = await readFile(join(root, "room/roles", `${role}.md`), "utf8");
+      const roleText = await readFile(join(root, "room/roles", `${role}.md`), "utf8").catch((error) => {
+        if (error.code === "ENOENT" && role === "director")
+          return readFile(join(root, "room/roles", "hq.md"), "utf8");
+        if (error.code === "ENOENT" && role === "hq")
+          return readFile(join(root, "room/roles", "director.md"), "utf8");
+        throw error;
+      });
       // SLP three-layer separation via shared/slp.mjs (pre-0.1.19 rollbacks keep legacy assembly).
       const instructions =
         ownerDuties === null
           ? `${ownership}\n\n${laws}\n\n${operating}\n\n${legacyPolicies}${roleText}`
-          : assembleRolePrompt(/** @type {"hq" | "lead" | "supervisor" | "peer" | "lens"} */ (role), {
-              ownership,
-              laws,
-              operating,
-              ownerDuties,
-              roleText,
-            });
+          : assembleRolePrompt(
+              /** @type {"director" | "hq" | "lead" | "supervisor" | "peer" | "lens"} */ (role),
+              {
+                ownership,
+                laws,
+                operating,
+                ownerDuties,
+                roleText,
+              },
+            );
       await manage(join(roleHome, "root-instructions.md"), instructions);
       if (harness === "devin") {
         const directory = join(profile.osHome, ".config/devin");
@@ -311,6 +320,8 @@ export async function prepareProfiles({ home, executables, isolatedRoot = undefi
       if (bytes) removals.push(path);
     }
   }
+  await assertNoLinks(join(home, "reports"));
+  await mkdir(join(home, "reports"), { recursive: true, mode: 0o700 });
   for (const profile of Object.values(profiles))
     await mkdir(profile.osHome, { recursive: true, mode: 0o700 });
   for (const [path, bytes] of writes) await atomicWrite(path, bytes);

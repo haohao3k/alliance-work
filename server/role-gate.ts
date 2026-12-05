@@ -1,38 +1,48 @@
+import { execFile } from "node:child_process";
 import { readFile, realpath } from "node:fs/promises";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
 import type { PaseoApi } from "@getpaseo/client";
+import { isDirectorRole } from "../shared/contracts";
 import { roleChildren } from "../shared/role-tools.mjs";
 import { parentProvider, SUPERVISOR_CREATES_NOTHING } from "./native-gate";
 import { allianceProvider } from "./runtime";
+
+const exec = promisify(execFile);
 
 export type GateRoom = { id: string; cwd: string };
 export type GateMember = {
   id: string;
   role: string;
+  roomId?: string;
   parentId?: string | null;
   cwd?: string;
   archivedAt?: string;
+  handbackPhase?: string;
   decision?: string;
 };
 export type GateRuntime = {
   home: string;
   /** The room an Alliance session in this directory belongs to, null when none exists yet. */
   peekRoom(cwd: string): Promise<GateRoom | null>;
-  /** Optional member store used to refuse concurrent writable sessions in the same checkout. */
-  store?: { members(roomId?: string): readonly GateMember[] };
+  /** Optional member store used to enforce singleton guards and refuse concurrent writers. */
+  store?: {
+    members(roomId?: string): readonly GateMember[];
+    room?(id: string): GateRoom;
+  };
 };
 
 /** Roles that write code in a checkout and must not collide in the same directory. */
 export const WRITABLE_ROLES = new Set(["lead", "peer"]);
 
-/** The directories the Human reserves for HQ alone: `<home>/hq-workspaces.json`. */
+/** The directories the Human reserves for Director/HQ alone: `<home>/hq-workspaces.json`. */
 export const HQ_SETTINGS = "hq-workspaces.json";
 async function settings(home: string): Promise<{ hq: string[]; exempt: string[] }> {
   try {
     const value = JSON.parse(await readFile(join(home, HQ_SETTINGS), "utf8"));
     const paths = (list: unknown) =>
       Array.isArray(list) ? list.filter((item): item is string => typeof item === "string") : [];
-    return { hq: paths(value?.hq), exempt: paths(value?.exempt) };
+    return { hq: [...paths(value?.director), ...paths(value?.hq)], exempt: paths(value?.exempt) };
   } catch {
     // Missing or unreadable: nothing is reserved; a bad file never blocks a launch.
     return { hq: [], exempt: [] };
@@ -40,10 +50,18 @@ async function settings(home: string): Promise<{ hq: string[]; exempt: string[] 
 }
 const resolved = (path: string) => realpath(path).catch(() => path);
 
+async function gitCommonDir(cwd: string): Promise<string | null> {
+  try {
+    const out = await exec("git", ["rev-parse", "--git-common-dir"], { cwd, timeout: 4000 });
+    return await realpath(resolve(cwd, out.stdout.trim())).catch(() => null);
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Whether sessions created for this directory land in an HQ workspace: only when the Human listed it (or
- * its room's directory) under `hq`; `exempt` wins. Nothing is derived from who is in the room: a new room
- * always starts with HQ alone, so deriving it from membership (0.2.0) refused every project's first Lead.
+ * Whether sessions created for this directory land in a Director/HQ workspace: only when the Human
+ * listed it (or its room's directory) under `director` or `hq`; `exempt` wins.
  */
 export async function hqWorkspace(cwd: string, runtime: GateRuntime): Promise<{ cwd: string } | null> {
   const room = await runtime.peekRoom(cwd).catch(() => null);
@@ -57,12 +75,136 @@ export async function hqWorkspace(cwd: string, runtime: GateRuntime): Promise<{ 
   return (await listed(hq)) ? { cwd: room?.cwd ?? [...places][0] } : null;
 }
 
+async function isMemberLiveUnarchived(id: string, paseo: PaseoApi): Promise<boolean> {
+  if (typeof paseo?.agents?.ref !== "function") return true;
+  try {
+    const live = await paseo.agents.ref(id).refresh();
+    if (!live?.agent) return false;
+    return live.agent.archivedAt == null;
+  } catch {
+    // Transient daemon read error: keep unarchived store record live rather than silently bypassing singleton guards.
+    return true;
+  }
+}
+
+async function liveAgentsFromPaseo(paseo: PaseoApi) {
+  if (typeof paseo?.agents?.list !== "function") return [];
+  try {
+    const listed = await paseo.agents.list();
+    return listed?.entries?.map((entry) => entry.agent) ?? [];
+  } catch {
+    return [];
+  }
+}
+
+function storeRoomCwd(gate: GateRuntime, roomId: string | undefined): string | undefined {
+  if (!roomId || !gate.store?.room) return undefined;
+  try {
+    return gate.store.room(roomId)?.cwd;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Enforce v0.3.2 topology singletons for newly created Alliance sessions:
+ * 1. Global singleton Director (covers canonical `director` and legacy `hq` together).
+ * 2. Per-repository singleton Lead (covers main checkout, git worktrees, and subdirectories of the same repo).
+ */
+export async function singletonCreationRefusal(
+  request: { agentId?: string; provider: string; cwd: string },
+  paseo: PaseoApi,
+  gate: GateRuntime,
+): Promise<string | null> {
+  const child = allianceProvider(request.provider);
+  if (!child) return null;
+
+  if (isDirectorRole(child.role)) {
+    const checked = new Set<string>();
+    for (const member of gate.store?.members() ?? []) {
+      if (request.agentId && member.id === request.agentId) continue;
+      if (!isDirectorRole(member.role)) continue;
+      checked.add(member.id);
+      if (member.archivedAt || member.handbackPhase === "archived") continue;
+      if (await isMemberLiveUnarchived(member.id, paseo)) {
+        return `Cannot create ${child.role}: another live Director (${member.id}, role=${member.role}) is already active globally. Only one live Director may exist; reuse ${member.id} or archive it first.`;
+      }
+    }
+    for (const agent of await liveAgentsFromPaseo(paseo)) {
+      if (!agent?.id || checked.has(agent.id)) continue;
+      if (request.agentId && agent.id === request.agentId) continue;
+      if (agent.archivedAt != null) continue;
+      const identity = agent.provider ? allianceProvider(agent.provider) : null;
+      if (identity && isDirectorRole(identity.role)) {
+        return `Cannot create ${child.role}: another live Director (${agent.id}, role=${identity.role}) is already active globally. Only one live Director may exist; reuse ${agent.id} or archive it first.`;
+      }
+    }
+    return null;
+  }
+
+  if (child.role === "lead") {
+    const targetResolved = await resolved(request.cwd);
+    const targetRoom = await gate.peekRoom(request.cwd).catch(() => null);
+    const targetRoomResolved = targetRoom ? await resolved(targetRoom.cwd) : null;
+    const targetGitRoot =
+      (await gitCommonDir(targetResolved)) ??
+      (targetRoomResolved ? await gitCommonDir(targetRoomResolved) : null);
+    const repoLabel = targetRoom?.cwd ?? targetResolved;
+
+    const sameRepo = async (candCwd: string | undefined, candRoomId: string | undefined) => {
+      const effectiveCwd = candCwd ?? storeRoomCwd(gate, candRoomId);
+      const candResolved = effectiveCwd ? await resolved(effectiveCwd) : null;
+      const candRoom =
+        candRoomId && effectiveCwd
+          ? { id: candRoomId, cwd: effectiveCwd }
+          : candResolved
+            ? await gate.peekRoom(candResolved).catch(() => null)
+            : null;
+      const candRoomResolved = candRoom?.cwd ? await resolved(candRoom.cwd) : null;
+      const candGitRoot =
+        (candResolved ? await gitCommonDir(candResolved) : null) ??
+        (candRoomResolved ? await gitCommonDir(candRoomResolved) : null);
+      if (targetGitRoot && candGitRoot) return targetGitRoot === candGitRoot;
+      if (targetGitRoot || candGitRoot) return false;
+      if (targetRoom?.id && candRoom?.id && targetRoom.id === candRoom.id) return true;
+      if (candResolved && (candResolved === targetResolved || candResolved === targetRoomResolved))
+        return true;
+      return Boolean(
+        candRoomResolved && (candRoomResolved === targetResolved || candRoomResolved === targetRoomResolved),
+      );
+    };
+
+    const checked = new Set<string>();
+    for (const member of gate.store?.members() ?? []) {
+      if (request.agentId && member.id === request.agentId) continue;
+      if (member.role !== "lead") continue;
+      checked.add(member.id);
+      if (member.archivedAt || member.handbackPhase === "archived") continue;
+      if (!(await sameRepo(member.cwd, member.roomId))) continue;
+      if (await isMemberLiveUnarchived(member.id, paseo)) {
+        return `Cannot create lead for ${repoLabel}: another live Lead (${member.id}) is already active for this repository. At most one live Lead may exist per repository; reuse ${member.id} or archive it first.`;
+      }
+    }
+    for (const agent of await liveAgentsFromPaseo(paseo)) {
+      if (!agent?.id || checked.has(agent.id)) continue;
+      if (request.agentId && agent.id === request.agentId) continue;
+      if (agent.archivedAt != null) continue;
+      const identity = agent.provider ? allianceProvider(agent.provider) : null;
+      if (identity?.role !== "lead") continue;
+      if (!(await sameRepo(agent.cwd, undefined))) continue;
+      return `Cannot create lead for ${repoLabel}: another live Lead (${agent.id}) is already active for this repository. At most one live Lead may exist per repository; reuse ${agent.id} or archive it first.`;
+    }
+  }
+
+  return null;
+}
+
 /**
  * Refuses spawning a second live writable member (`lead` or `peer`) into a checkout already occupied
  * by another active (non-archived, non-stopped, unconcluded) writable member. A Lead owns coordination
  * of its checkout and may delegate to one Peer inside that same checkout; a second concurrent Peer or
  * any sibling Lead/Peer collision still requires an isolated worktree. Read-only roles (`lens`,
- * `supervisor`) and `hq` are never blocked and never block a writer.
+ * `supervisor`) and `director`/`hq` are never blocked and never block a writer.
  */
 async function concurrentWriterRefusal(
   request: { agentId?: string; cwd: string },
@@ -107,10 +249,10 @@ async function concurrentWriterRefusal(
 }
 
 /**
- * Why an Alliance member may not create this Alliance session, or null. Applies to a session a member
- * creates (MCP create_agent, `paseo agent run` with PASEO_AGENT_ID, a WebSocket callerAgentId): the
- * Human's own sessions have no parent and stay unrestricted, and only creation is gated (resume,
- * refresh and import are not), so a running member is never touched.
+ * Why an Alliance session may not be created, or null. Singleton Director and per-repo Lead guards
+ * apply to every creation (Human and member alike); workspace reservation and concurrent-writer
+ * rules apply to member-created children. Only creation is gated (resume, refresh and import are
+ * not), so a running member is never touched.
  */
 export async function memberCreationRefusal(
   request: {
@@ -126,17 +268,20 @@ export async function memberCreationRefusal(
   const child = allianceProvider(request.provider);
   if (request.reason !== "create" || !child) return null;
   const found = await parentProvider(request.labels, paseo);
-  if (!found) return null;
-  if ("error" in found)
+  if (found && "error" in found)
     return `${request.provider} refused: cannot read parent ${found.id} to check the role rules (${found.error})`;
-  const parent = found.provider ? allianceProvider(found.provider) : null;
-  if (!parent) return null;
-  const allowed = roleChildren[parent.role];
-  if (allowed && !allowed.includes(child.role)) return SUPERVISOR_CREATES_NOTHING;
-  if (child.role === "hq") return null;
+  const parent = found?.provider ? allianceProvider(found.provider) : null;
+  if (parent) {
+    const allowed = roleChildren[parent.role];
+    if (allowed && !allowed.includes(child.role)) return SUPERVISOR_CREATES_NOTHING;
+  }
   const gate = await runtime();
+  const singleton = await singletonCreationRefusal(request, paseo, gate);
+  if (singleton) return singleton;
+  if (!found || !parent) return null;
+  if (isDirectorRole(child.role)) return null;
   const hq = await hqWorkspace(request.cwd, gate);
   if (hq)
-    return `A ${child.role} cannot be created in the HQ workspace ${hq.cwd}: the Human reserved that directory for HQ. Create it in the project's repo: call create_workspace (isolation: "local", path: "<repo>") and pass its workspaceId to create_agent, or use an existing repo workspace's workspaceId, or \`paseo agent run --workspace ID\`. The reservation is the "hq" list in ${join(gate.home, HQ_SETTINGS)}.`;
+    return `A ${child.role} cannot be created in the HQ workspace ${hq.cwd}: the Human reserved that directory for Director/HQ. Create it in the project's repo: call create_workspace (isolation: "local", path: "<repo>") and pass its workspaceId to create_agent, or use an existing repo workspace's workspaceId, or \`paseo agent run --workspace ID\`. The reservation is the "director" or "hq" list in ${join(gate.home, HQ_SETTINGS)}.`;
   return concurrentWriterRefusal(request, child.role, { id: found.id, role: parent.role }, gate, paseo);
 }

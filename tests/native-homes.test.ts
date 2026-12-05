@@ -253,7 +253,9 @@ async function nativeResponse<T>(
 for (const role of ["peer", "supervisor"]) {
   const expected = [
     "project-check",
-    ...(role === "peer" ? ["alliance-test-audit", "alliance-blast-radius"] : ["alliance-friction"]),
+    ...(role === "peer"
+      ? ["alliance-test-audit", "alliance-blast-radius"]
+      : ["alliance-friction", "alliance-room-radar", "alliance-decision-radar"]),
   ].sort();
   test(`native Codex ${role} only enables selected playbooks despite project and bundled discovery`, {
     skip: !enabled,

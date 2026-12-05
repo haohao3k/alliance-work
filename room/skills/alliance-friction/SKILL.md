@@ -1,11 +1,11 @@
 ---
 name: alliance-friction
-description: Use when you are the Supervisor woken by an anomaly or conducting a post-sprint workflow audit, or when HQ reviews an escalation. Verifies breaches and silent blind spots from primary records, recommends or prepares safe workflow fixes, and prunes unnecessary ceremony.
+description: Use when you are an on-demand Supervisor conducting a post-sprint or Radar-ledger workflow audit, or when Director/HQ reviews an escalation. Reads radar/events.jsonl and primary records, reports only to Director/HQ with zero worker steering, writes lessons, and prunes ceremony.
 ---
 
 # Friction
 
-Friction is cost the work did not need: a breach of rules, silent workaround blind spots, or work stuck/looping without progress. Find it in primary records (assignments, commits, diffs, native history, verification reports), never in an agent's summary of itself. Never poll active lanes; act on concrete anomalies or explicit post-sprint audit requests (including green sprints).
+Friction is cost the work did not need: a breach of rules, silent workaround blind spots, or work stuck/looping without progress. Find it in primary records (the Radar plugin ledger at `<allianceHome>/rooms/<roomId>/radar/events.jsonl`, assignments, commits, diffs, native history, verification reports), never in an agent's summary of itself. Never poll active lanes and never auto-spawn; act only on explicit on-demand or post-sprint audit requests (including green sprints).
 
 | Signal | Primary-record check |
 |---|---|
@@ -19,9 +19,9 @@ Classes: `LOOP` same action or error with nothing new; `STALL`; `QUEUE` waiting 
 
 Close each candidate as verified, dismissed (why), or unverified risk (the one check that settles it), after ruling out a legitimate wait or innocent reading. If nothing actionable is found, end quietly without messaging anyone.
 
-## Correct and record
+## Report and record (zero-steer)
 
-Wait for natural turn boundaries; interrupt a running agent mid-turn **only** for active harm or an infinite loop (state why). Send the violator one concise `alliance-work tell <id> ...` naming the rule, primary evidence, and smallest fix (and notify a Peer's Lead). Prefer the earliest structural layer (code guard/check, then brief, last a prompt rule). Escalate repeats, ignored corrections, or degraded compacted owners to HQ with evidence.
+Enforce **zero-steer**: never steer, message, or interrupt Lead, Peer, or Lens directly (neither mid-turn nor at turn boundaries). Report structured, evidence-bound findings **only up to Director** (or legacy HQ) via `alliance-work tell <director-id> ...`—and if nothing actionable is found, end quietly without messaging anyone (`signal_only_escalation`). Every `FAIL` or breach claim must cite primary evidence (`path:line`, commit SHA, command output, or `radar/events.jsonl` entry); without primary evidence, record `unverified_risk` with the single smallest verification step (`evidence_bound_verdict`). Prefer the earliest structural layer (code guard/check or Radar sensor, then brief, last a prompt rule), and recommend fresh-session reseating to Director when an owner is degraded.
 
 Record each verified durable lesson once (merging duplicates) in `<repo>/.alliance/lessons.md`, and cross-repo provider/safety traps in the Alliance home's global `lessons.md`:
 
@@ -37,6 +37,6 @@ Record each verified durable lesson once (merging duplicates) in `<repo>/.allian
 
 After a sprint or major task (including green runs with zero anomalies), audit the orchestration system from primary records:
 
-1. **Reconstruct the joined timeline:** read cross-role logs, assignments, diffs, and verify reports across HQ, Lead, Peers, and Lenses; mark unobservable steps as `not observed`.
-2. **Judge mechanisms by outcome vs cost:** for each workflow mechanism used (briefs, drift checks, reviews, obligations, gates, handbacks, skills), check whether it prevented a defect or changed a decision and assign one verdict: **`keep`**, **`simplify`**, or **`remove`**. Prefer removing an unnecessary step over adding a new rule.
-3. **Prepare safe, reversible workflow PRs:** for verified prompt/skill/tooling improvements (never product business logic), prepare a clean patch in an isolated branch/worktree with the exact verification signal for the next comparable run, and submit it to the Human or HQ for review before merging or reloading. If the signal persists, revert.
+1. **Reconstruct the joined timeline:** read `<allianceHome>/rooms/<roomId>/radar/events.jsonl` plus cross-role logs, assignments, diffs, and verify reports across Director/HQ, Lead, Peers, and Lenses; mark unobservable steps as `not observed`.
+2. **Judge mechanisms by outcome vs cost:** for each workflow mechanism used (Radar gates, briefs, reviews, obligations, handbacks, skills), check whether it prevented a defect or changed a decision and assign one verdict: **`keep`**, **`simplify`**, or **`remove`**. Prefer removing an unnecessary step over adding a new rule.
+3. **Prepare safe, reversible workflow PRs:** for verified prompt/skill/tooling improvements (never product business logic), prepare a clean patch in an isolated branch/worktree with the exact verification signal for the next comparable run, and submit it to the Human or Director/HQ for review before merging or reloading. If the signal persists, revert.

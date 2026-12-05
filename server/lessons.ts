@@ -1,5 +1,6 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
+import { isDirectorRole } from "../shared/contracts";
 import { assertNoLinks } from "./profile-integrity.mjs";
 import { projectRootFor } from "./project-skills.mjs";
 
@@ -9,14 +10,17 @@ export const LESSONS_FILE = ".alliance/lessons.md";
 export const GLOBAL_LESSONS_FILE = "lessons.md";
 /** What a session reads at start; more stays in the file for the session to open itself. */
 export const LESSONS_WORDS = 600;
-/** Tighter cap for HQ so delegation/provider traps surface without bloating its prompt. */
-export const HQ_LESSONS_WORDS = 300;
+/** Tighter cap for Director/HQ so delegation/provider traps surface without bloating its prompt. */
+export const DIRECTOR_LESSONS_WORDS = 300;
+/** Backwards-compatible alias for `DIRECTOR_LESSONS_WORDS`. */
+export const HQ_LESSONS_WORDS = DIRECTOR_LESSONS_WORDS;
 /** A file larger than this is skipped rather than parsed. */
 const LESSONS_BYTES = 256 * 1024;
 /** Roles that read lessons at session start; Lens stays unframed and reads none. */
-export const LESSON_ROLES = new Set(["hq", "lead", "peer", "supervisor"]);
+export const LESSON_ROLES = new Set(["director", "hq", "lead", "peer", "supervisor"]);
 
-export const lessonsBudget = (role: string) => (role === "hq" ? HQ_LESSONS_WORDS : LESSONS_WORDS);
+export const lessonsBudget = (role: string) =>
+  isDirectorRole(role) ? DIRECTOR_LESSONS_WORDS : LESSONS_WORDS;
 
 type Entry = { heading: string; body: string; date: string; repeats: number; index: number };
 

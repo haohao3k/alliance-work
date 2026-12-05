@@ -8,7 +8,7 @@ export const ClaudeAccountId = z
   .string()
   .regex(/^[a-z0-9][a-z0-9-]{0,23}$/)
   .refine((id) => !["legacy", "inherit", "auto", "default"].includes(id), "Reserved account name");
-export const ClaudeRole = z.enum(["hq", "supervisor", "lead", "peer", "lens"]);
+export const ClaudeRole = z.enum(["director", "hq", "supervisor", "lead", "peer", "lens"]);
 export const ClaudeSelection = z.union([z.literal("legacy"), ClaudeAccountId]);
 export const ClaudeRoomId = z.uuid();
 export const ClaudeProjectAccounts = z

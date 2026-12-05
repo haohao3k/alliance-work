@@ -59,9 +59,9 @@ export function modelFamily(harness, model) {
 }
 
 /** Roles whose omitted effort defaults to "high" whenever the model catalog offers it. */
-export const HIGH_EFFORT_ROLES = new Set(["hq", "lead", "lens"]);
+export const HIGH_EFFORT_ROLES = new Set(["director", "hq", "lead", "lens"]);
 /** Owner roles that should not silently run below the "high" thinking effort floor after hot-swap. */
-export const OWNER_HIGH_EFFORT_ROLES = new Set(["hq", "lead"]);
+export const OWNER_HIGH_EFFORT_ROLES = new Set(["director", "hq", "lead"]);
 /** Thinking option IDs strictly below "high". */
 export const BELOW_HIGH_EFFORTS = new Set(["off", "none", "minimal", "low", "medium"]);
 /** Shared auto-compaction context ceiling applied across Claude, Codex, and Pi harnesses. */

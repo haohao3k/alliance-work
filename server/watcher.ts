@@ -1,9 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { PaseoApi } from "@getpaseo/client";
-import { ALLIANCE_ALERT_KIND, ALLIANCE_ALERT_VERSION } from "../shared/contracts";
+import { ALLIANCE_ALERT_KIND, ALLIANCE_ALERT_VERSION, isDirectorRole } from "../shared/contracts";
 import { responsibleOwner } from "../shared/operations";
 import {
   type ActivityMonitorOptions,
+  type LiveActivityAlert,
   type LiveActivitySnapshot,
   NativeActivityMonitor,
 } from "./activity-monitor";
@@ -30,6 +31,7 @@ export interface WatcherOptions extends ActivityMonitorOptions {
   stallTimeoutMs?: number;
   quiescentDeadlockMs?: number;
   quiescentRepeatMs?: number;
+  radarAlerts?: (agentId: string) => readonly LiveActivityAlert[];
 }
 
 /**
@@ -50,6 +52,7 @@ export class AllianceWatcher {
   private readonly stallTimeoutMs: number;
   private readonly quiescentDeadlockMs: number;
   private readonly quiescentRepeatMs: number;
+  private readonly radarAlerts?: (agentId: string) => readonly LiveActivityAlert[];
   readonly activity: NativeActivityMonitor;
   private running?: Promise<void>;
   private stopped = false;
@@ -63,6 +66,7 @@ export class AllianceWatcher {
     this.stallTimeoutMs = options?.stallTimeoutMs ?? STALL_TIMEOUT_MS;
     this.quiescentDeadlockMs = options?.quiescentDeadlockMs ?? QUIESCENT_DEADLOCK_MS;
     this.quiescentRepeatMs = options?.quiescentRepeatMs ?? QUIESCENT_REPEAT_MS;
+    this.radarAlerts = options?.radarAlerts;
     this.activity = new NativeActivityMonitor(store, now, options);
   }
 
@@ -140,8 +144,8 @@ export class AllianceWatcher {
     if (JSON.stringify(approvals) !== JSON.stringify(prior)) {
       this.store.updateMember(id, { approvals: approvals.length ? approvals : undefined });
     }
-    // HQ interacts with the Human directly; non-HQ Alliance members run unattended and auto-deny after 5m.
-    if (member.role === "hq") return;
+    // Director/HQ interacts with the Human directly; other Alliance members run unattended and auto-deny after 5m.
+    if (isDirectorRole(member.role)) return;
     for (const p of asking) {
       const since = approvals.find((a) => a.id === p.id)?.since ?? this.now();
       if (this.now() - since < this.approvalTimeoutMs) continue;
@@ -257,7 +261,7 @@ export class AllianceWatcher {
     for (const member of members) {
       if (this.stopped) return;
       if (member.archivedAt || concluded(member) || member.decision === "rejected") continue;
-      if (member.role === "hq" || member.role === "supervisor") continue;
+      if (isDirectorRole(member.role) || member.role === "supervisor") continue;
       if (member.humanEscalation) continue;
       if (member.handbackPhase === "waiting" || member.handbackPhase === "blocked") continue;
 
@@ -352,7 +356,10 @@ export class AllianceWatcher {
     for (const room of this.store.rooms()) {
       if (this.stopped) return;
       const members = this.store.members(room.id).filter((m) => !m.archivedAt);
-      const hqs = members.filter((m) => m.role === "hq");
+      const roomDirectors = members.filter((m) => isDirectorRole(m.role));
+      const hqs = roomDirectors.length
+        ? roomDirectors
+        : this.store.members().filter((m) => !m.archivedAt && isDirectorRole(m.role));
       if (!hqs.length) continue;
 
       const alerts: { key: string; title: string; detail: string; memberId: string; since: number }[] = [];
@@ -391,6 +398,15 @@ export class AllianceWatcher {
             detail: liveAlert.detail,
             memberId: m.id,
             since: liveAlert.since,
+          });
+        }
+        for (const radarAlert of this.radarAlerts?.(m.id) ?? []) {
+          alerts.push({
+            key: radarAlert.key,
+            title: radarAlert.title,
+            detail: radarAlert.detail,
+            memberId: m.id,
+            since: radarAlert.since,
           });
         }
       }

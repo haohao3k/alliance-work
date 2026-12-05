@@ -17,6 +17,7 @@ import {
 } from "../shared/room-board";
 import { AccountPools } from "./account-pools";
 import { ElapsedTime } from "./elapsed-time";
+import { ObserverEditor } from "./observer-editor";
 import { RoutingEditor } from "./routing-editor";
 
 type Props = PluginSurfaceProps;
@@ -155,7 +156,7 @@ export function Rooms(props: Props) {
   const listRooms = useRpc(roomList);
   const readPools = useRpc(poolsRead);
 
-  const [tab, setTab] = useState<"rooms" | "accounts">("rooms");
+  const [tab, setTab] = useState<"rooms" | "accounts" | "observer">("rooms");
   const [filter, setFilter] = useState<SessionFilter>("all");
   const [search, setSearch] = useState("");
   const [showArchived, setShowArchived] = useState(false);
@@ -188,14 +189,16 @@ export function Rooms(props: Props) {
         <View
           style={{
             flexDirection: "row",
+            flexWrap: "wrap",
             alignItems: "center",
             justifyContent: "space-between",
+            gap: 8,
             padding: 12,
             borderBottomWidth: 1,
             borderColor: c.border,
           }}
         >
-          <View style={{ flexDirection: "row", gap: 8 }}>
+          <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
             <Button label="Rooms" icon="UsersRound" onPress={() => setTab("rooms")} colors={c} />
             <Button
               label="Accounts & Pools"
@@ -204,6 +207,7 @@ export function Rooms(props: Props) {
               onPress={() => setTab("accounts")}
               colors={c}
             />
+            <Button label="Observer" icon="Radar" onPress={() => setTab("observer")} colors={c} />
           </View>
           <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{host.label}</Text>
         </View>
@@ -213,6 +217,52 @@ export function Rooms(props: Props) {
           rooms={data.data?.rooms ?? []}
           onClose={() => setTab("rooms")}
         />
+      </View>
+    );
+  }
+
+  if (tab === "observer") {
+    return (
+      <View style={{ flex: 1, backgroundColor: c.surface0 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            flexWrap: "wrap",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            padding: 12,
+            borderBottomWidth: 1,
+            borderColor: c.border,
+          }}
+        >
+          <View style={{ flexDirection: "row", flexWrap: "wrap", alignItems: "center", gap: 8 }}>
+            <Button label="Rooms" icon="UsersRound" onPress={() => setTab("rooms")} colors={c} />
+            <Button
+              label={`Accounts (${pools.data?.accounts.length ?? 0})`}
+              icon="KeyRound"
+              onPress={() => setTab("accounts")}
+              colors={c}
+            />
+            <Button
+              label="Model routing"
+              icon="SlidersHorizontal"
+              onPress={() => setRoutingOpen(true)}
+              colors={c}
+            />
+            <Button label="Observer" icon="Radar" selected onPress={() => setTab("observer")} colors={c} />
+          </View>
+          <Text style={{ color: c.foregroundMuted, fontSize: 12 }}>{host.label}</Text>
+        </View>
+        <ObserverEditor key={host.id} host={host} theme={theme} onOpenRouting={() => setRoutingOpen(true)} />
+        {routingOpen && (
+          <RoutingEditor
+            hostId={host.id}
+            hostLabel={host.label}
+            theme={theme}
+            onClose={() => setRoutingOpen(false)}
+          />
+        )}
       </View>
     );
   }
@@ -246,6 +296,7 @@ export function Rooms(props: Props) {
             onPress={() => setRoutingOpen(true)}
             colors={c}
           />
+          <Button label="Observer" icon="Radar" onPress={() => setTab("observer")} colors={c} />
           <Button label="Add project" icon="FolderPlus" onPress={() => setPicking(true)} colors={c} />
         </View>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>

@@ -5,7 +5,7 @@ description: Evaluate candidate code diffs and artifacts against the 11-check De
 
 # Decision-Radar — Quét artifact & codebase (8 `DIFF_CODE` gốc + 3 mở rộng)
 
-Read-only diff and artifact rubric applied at `handback` and pre-`accept` boundaries against `git diff base..HEAD` and candidate artifacts. The Alliance Work Paseo plugin daemon runs this rubric automatically via its stateless 1-shot Radar Judge, logs verdicts to `<allianceHome>/rooms/<roomId>/radar/events.jsonl`, and surfaces active findings on the Soft Accept Gate without hard-blocking `alliance-work accept`. Use this skill when auditing candidate diffs, reviewing Radar ledger findings, or challenging architectural regressions.
+Read-only diff and artifact rubric applied at `handback` and pre-`accept` boundaries against `git diff base..HEAD` and candidate artifacts. The Alliance Work Paseo plugin daemon runs this rubric automatically via its stateless 1-shot Radar Judge, writes flat v2 findings to `<allianceHome>/rooms/<roomId>/radar/events.jsonl`, and enforces the Conditional Hard Gate (hard-blocking critical `FAIL`s unless Director/HQ/Human passes `--override-radar`, while surfacing non-critical findings as `radarWarnings`). Use this skill when auditing candidate diffs, reviewing Radar ledger findings, or challenging architectural regressions.
 
 ## Code (`DIFF_CODE`)
 

@@ -52,9 +52,11 @@ Open a project in Paseo and start an **Alliance** profile. A missing room is cre
 an existing room is reused, including an unambiguous matching Git worktree. Give the agent its
 assignment in the native chat.
 
-**Alliance Work** in the Paseo sidebar provides the lean live monitor with two views: **Rooms**
+**Alliance Work** in the Paseo sidebar provides the lean live monitor with three views: **Rooms**
 (filter by `all`, `working`, `attention`, `idle`, search, **Add project**, **Show archived**, open
-obligations, live 0-token Paseo tool activity, and one-click session jump) and **Accounts & Pools**. The sidebar
+obligations, live 0-token Paseo tool activity, and one-click session jump), **Accounts & Pools**,
+and **Observer** (System 1 `/v1/decisions` / Jev triage, strong System 2 verifier routing, and
+`srcwalk` repo sweep caps). The sidebar
 workspace badge highlights members needing Human decisions, degraded Supervisors, or stalls, and
 the room Director/HQ timeline receives deduplicated zero-prompt alert cards (including Radar `FAIL`
 cards) without starting an LLM turn.
@@ -162,22 +164,39 @@ candidate-bound acceptance with no extra coordination MCP server or second messa
   Paseo `create_workspace` (`isolation: "worktree"`), let each Peer touch every layer its domain
   needs, and let Lead resolve merge conflicts at integration. Creation gates block two concurrent
   writable `lead`/`peer` sessions in the same checkout.
-- **Embedded 24/7 Radar Plugin & Soft Accept Gate:** continuous room monitoring runs inside the
+- **Embedded 24/7 Radar Plugin & Conditional Hard Gate:** continuous room monitoring runs inside the
   Paseo plugin daemon via **PA1 (stateless 1-shot judge)** across 4 native hooks (`brief`, `scan`,
   `handback` + `diff`, and `accept`) with **0 timer polling**, **zero auto-spawned Supervisor** and
-  **zero worker steering**:
+  **zero prompt injection**:
   - **Layer 1 (0-token sensors)** catches mechanical signals (`tool-loop`, `silent-hang`,
     `scope-drift`, unanchored brief stubs, skipped tests/empty catches, ownership contention, secret
     hints); **Layer 2 (stateless 1-shot judge)** evaluates **Room-Radar (15+5 = 20 checks)** and
     **Decision-Radar (8+3 = 11 `DIFF_CODE` checks)** using the `radar` tier in `routing.json`
     (degrading cleanly to Layer 1 when offline).
-  - Two code-enforced invariants: **`evidence_bound_verdict`** (any `FAIL` without primary evidence
-    downgrades to `UNVERIFIED_RISK`) and **`signal_only_escalation`** (clean `PASS` logs silently;
-    `FAIL` appends a 0-token `alliance-alert` card to Director/HQ). Every verdict appends to
-    `~/.alliance-work/rooms/<id>/radar/events.jsonl`.
-  - **Soft Accept Gate:** `accept --dry-run` and `accept` surface active `radarWarnings` and
-    Director alert cards without hard-blocking `accept`. See
-    [Plugin Radar engine and Soft Accept Gate](docs/operations.md#plugin-radar-engine-and-soft-accept-gate).
+  - Two strict code-enforced Demon invariants: **`evidence_bound_verdict`** (every `WARN` and
+    `FAIL` must cite primary evidence—`file:line`, commit SHA, diff hunk, or multi-field log/command
+    excerpt—or it is **auto-discarded**, never emitted; System 1 outputs probabilities only) and
+    **`signal_only_escalation`** (strictly locked to `card-only` + passive Conditional Hard Gate,
+    with **zero prompt/turn injection** into workers, Leads, or Director; clean `PASS` stays silent;
+    confirmed `FAIL` emits a 0-token `alliance-alert` card). Every backed finding appends as a flat
+    v2 JSONL line (`kind: "radar_alert"` / `"radar_override"`) to
+    `~/.alliance-work/rooms/<id>/radar/events.jsonl` (zero `PASS` noise lines).
+  - **Conditional Hard Gate:** evidence-bound `FAIL` verdicts on the 4 critical rules
+    (`dropped_objection_or_risk`, `unsafe_state_mutation_or_blast_radius`,
+    `test_or_contract_hollowing`, `evidence_lacks_support`) **hard-block** `accept --dry-run` and
+    `accept` unless **Director / legacy HQ / Human** passes
+    `--override-radar "<technical justification >=16 chars>"` (recorded in SQLite, `dispositions/*.json`
+    and `radar/events.jsonl`; `lead`/`peer`/`lens`/`supervisor` are refused). Non-critical `FAIL`/`WARN`
+    and critical `WARN` remain non-blocking `radarWarnings`. See
+    [Plugin Radar engine and Conditional Hard Gate](docs/operations.md#plugin-radar-engine-and-conditional-hard-gate).
+  - **Observer System 1 → System 2 & `srcwalk` sweep:** configure optional fast System 1 triage
+    (`openai-decisions` `/v1/decisions` or `jev-native`, with API key stored `0600` in
+    `~/.alliance-work/credentials/observer.json`) feeding strong System 2 verification
+    (`observer-verify` tier—Opus / Neon at `high`+ effort, rejecting weak/fast pins; escalation
+    policy locked to `card-only`) in
+    **Alliance Work → Observer**, and inspect, probe, or sweep repositories with
+    `alliance-work observer status | test | scan [path]`. See
+    [Observer pipeline and srcwalk sweep](docs/operations.md#observer-pipeline-and-srcwalk-sweep).
 - **Read-only on-demand Supervisor:** never auto-spawned, **0% product business logic**, creates
   zero agents, locked to read-only Paseo tools, and **never steers** Lead/Peer/Lens. Spawned only on
   explicit post-sprint / green-sprint audit requests to read `rooms/<id>/radar/events.jsonl` with
@@ -187,9 +206,10 @@ candidate-bound acceptance with no extra coordination MCP server or second messa
 - **AFK-safe coordination CLI & zero-token native tracking:** replace runaway continuation and
   timer-polling loops with native Paseo `notifyOnFinish`, real-time `timeline.subscribe` monitoring
   (0 tokens), and two lean primitives:
-  - `alliance-work tell <id> (--file <path> | <message...>) [--interrupt]` — non-interrupting by
-    default (`steer`); `--interrupt` only for urgent harm or infinite loops; refuses bare `-`
-    (Supervisor may only message Director/HQ).
+  - `alliance-work tell <id> (--file <path> | <message...>) [--caller NAME] [--interrupt]` —
+    non-interrupting by default (`steer`); `--interrupt` only for urgent harm or infinite loops;
+    refuses bare `-` (Supervisor may only message Director/HQ; `--caller poke` enforces
+    Director/HQ-only targeting and the Paseo MCP Gateway JSON reply contract).
   - `alliance-work handback --phase active|review|blocked|waiting|archived --reason TEXT` — explicit
     lightweight handback state with zero auto-continuation.
   See [Telling, handback and zero-token monitoring](docs/operations.md#telling-handback-and-zero-token-monitoring).
@@ -214,7 +234,7 @@ candidate-bound acceptance with no extra coordination MCP server or second messa
 ```sh
 alliance-work verify --scenario persistence --kind runtime --target local-test --input .env.local -- npm run test:e2e
 alliance-work accept --agent CANDIDATE_OWNER_ID --report /absolute/report.json --dry-run
-alliance-work accept --agent CANDIDATE_OWNER_ID --report /absolute/report.json
+alliance-work accept --agent CANDIDATE_OWNER_ID --report /absolute/report.json [--override-radar "Technical rationale >=16 chars"]
 alliance-work reject --agent CANDIDATE_OWNER_ID --reason "Missing error path" --rework "Handle 409 responses"
 alliance-work close --agent ID[,ID...] --reason "Superseded by newer lane"
 ```
@@ -222,9 +242,11 @@ alliance-work close --agent ID[,ID...] --reason "Superseded by newer lane"
 `verify` defaults to `--kind test` and binds checkout, Git `HEAD`/`--base`, tracked/untracked
 files, `--input`, `--artifact` and `--unverified` outside the candidate tree. `accept` resolves
 same-repo Git worktrees automatically, supports `--product JOURNEY.json` (required for Lead/HQ
-unless Human decides), `--integration PLAN.json`, `--analysis-root` and `--dry-run`. Persist
+unless Human decides), `--integration PLAN.json`, `--analysis-root`, `--override-radar TEXT`
+(Director/HQ/Human only for critical Radar hard blocks) and `--dry-run`. Persist
 cross-session future work in the CAS [durable obligation ledger](docs/operations.md#durable-obligations)
-and transfer supervisory responsibility with `alliance-work members owner`
+(`obligations list` defaults to active P0 + Active Milestone items only, auto-dormanting stale
+items after 24h) and transfer supervisory responsibility with `alliance-work members owner`
 ([responsibility and ownership](docs/operations.md#responsibility-and-ownership)). See
 [closing work by decision](docs/operations.md#closing-work-by-decision) and
 [workflow details](docs/quickstart.vi.md).

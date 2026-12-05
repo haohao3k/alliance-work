@@ -68,7 +68,7 @@ export function regrounding(
   if (compactions && !compactions.told) {
     const owner = isDirectorRole(member.role) || member.role === "lead";
     notices.push(
-      `Your context was compacted (${compactions.count} time${compactions.count === 1 ? "" : "s"} in this session): what you remember of earlier turns is a summary. Before you decide anything, read ${member.assignment}${owner ? ", your requirement table" : ""} and alliance-work obligations list --owner ${member.id}.${owner && compactions.count >= 2 ? " At the next milestone boundary hand the outcome to a fresh session with that table and the open decisions, instead of carrying on from summaries." : ""}`,
+      `Your context was compacted (${compactions.count} time${compactions.count === 1 ? "" : "s"} in this session): what you remember of earlier turns is a summary. Before you decide anything, read ${member.assignment}${owner ? ", your requirement table" : ""} and alliance-work obligations list --owner ${member.id} (returns active P0 and current-milestone obligations only; dormant >24h and backlog items stay excluded unless --all is passed).${owner && compactions.count >= 2 ? " At the next milestone boundary hand the outcome to a fresh session with that table and the open decisions, instead of carrying on from summaries." : ""}`,
     );
   }
   const effortWarning = member.effortWarning;

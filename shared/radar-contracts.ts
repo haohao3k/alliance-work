@@ -70,7 +70,7 @@ export const RadarCheckVerdict = z.object({
   urgency: RadarUrgency,
   evidence: z.string(),
   recommendation: z.string(),
-  source: z.enum(["layer1", "layer2", "enforced"]).optional(),
+  source: z.enum(["layer1", "layer2", "system2", "enforced"]).optional(),
   downgradedFrom: z.literal("FAIL").optional(),
   downgradeReason: z.string().optional(),
   verificationStep: z.string().optional(),
@@ -107,6 +107,41 @@ export const RadarSnapshot = z.object({
 });
 export type RadarSnapshotRecord = z.infer<typeof RadarSnapshot>;
 
+export const RadarSystem1CheckSignal = z.object({
+  checkId: z.string().min(1),
+  kind: z.enum(["predicate", "choice", "score"]),
+  probability: z.number().min(0).max(1),
+  selectedOption: z.string().nullable().optional(),
+  score: z.number().nullable().optional(),
+  flagged: z.boolean(),
+  refused: z.boolean().optional(),
+});
+export type RadarSystem1CheckSignalRecord = z.infer<typeof RadarSystem1CheckSignal>;
+
+export const RadarSystem1Record = z.object({
+  adapter: z.enum(["openai-decisions", "jev-native"]),
+  model: z.string(),
+  latencyMs: z.number().int().nonnegative(),
+  decision: z.enum(["PASS", "WARN", "ESCALATE", "DEGRADED"]),
+  urgencyScore: z.number().nullable(),
+  flaggedCheckIds: z.array(z.string()),
+  checks: z.array(RadarSystem1CheckSignal),
+  error: z.string().nullable().optional(),
+});
+export type RadarSystem1Summary = z.infer<typeof RadarSystem1Record>;
+
+export const RadarSystem2Record = z.object({
+  mode: z.enum(["stateless", "supervisor", "off"]),
+  invoked: z.boolean(),
+  model: z.string().nullable(),
+  effort: z.string().nullable().optional(),
+  confirmedFails: z.number().int().nonnegative(),
+  dismissedFalsePositives: z.array(z.string()),
+  turnInjectedTo: z.string().nullable().optional(),
+  error: z.string().nullable().optional(),
+});
+export type RadarSystem2Summary = z.infer<typeof RadarSystem2Record>;
+
 export const RadarEventRecord = z.object({
   version: z.literal(1),
   id: z.string().min(1),
@@ -120,7 +155,7 @@ export const RadarEventRecord = z.object({
   headSha: z.string().nullable(),
   overallStatus: RadarVerdictStatus,
   maxUrgency: RadarUrgency,
-  judgeMode: z.enum(["llm", "layer1-only", "degraded"]),
+  judgeMode: z.enum(["llm", "layer1-only", "degraded", "system1-pass", "system1-warn", "system1-system2"]),
   judgeModel: z.string().nullable(),
   judgeError: z.string().nullable().optional(),
   escalated: z.boolean(),
@@ -128,28 +163,85 @@ export const RadarEventRecord = z.object({
   summary: z.string(),
   layer1Signals: z.array(RadarLayer1Signal),
   verdicts: z.array(RadarCheckVerdict),
+  discardedCount: z.number().int().nonnegative().default(0),
+  system1: RadarSystem1Record.optional(),
+  system2: RadarSystem2Record.optional(),
 });
 export type RadarEvent = z.infer<typeof RadarEventRecord>;
 
-export const RadarSoftGateResult = z.object({
-  ok: z.literal(true),
-  blocked: z.literal(false),
+/** Standardized v2 flat per-finding JSONL line for `rooms/<id>/radar/events.jsonl` & MCP `get_radar_alerts`. */
+export const RadarAlertLine = z.object({
+  version: z.literal(2),
+  kind: z.literal("radar_alert"),
+  eventId: z.string().min(1),
+  timestamp: z.iso.datetime(),
+  roomId: z.string().min(1),
+  targetAgentId: z.string().min(1),
+  targetRole: z.string().min(1),
+  gate: RadarGate,
+  suite: RadarSuite,
+  ruleId: z.string().min(1),
+  severity: z.enum(["WARN", "FAIL"]),
+  critical: z.boolean(),
+  urgency: RadarUrgency,
+  evidence: z.string().min(8),
+  recommendation: z.string().max(400),
+  source: z.enum(["layer1", "layer2", "system2"]),
+  turnId: z.string().nullable(),
+  headSha: z.string().nullable(),
+  alertKey: z.string().nullable(),
+  dedupeKey: z.string().min(1),
+});
+export type RadarAlertLineRecord = z.infer<typeof RadarAlertLine>;
+
+/** Immutable v2 audit line recorded whenever Director/HQ/Human overrides a critical Radar Hard Block. */
+export const RadarOverrideLine = z.object({
+  version: z.literal(2),
+  kind: z.literal("radar_override"),
+  eventId: z.string().min(1),
+  timestamp: z.iso.datetime(),
+  roomId: z.string().min(1),
+  targetAgentId: z.string().min(1),
+  gate: z.literal("accept"),
+  actorId: z.string().nullable(),
+  actorRole: z.enum(["human", "director", "hq"]),
+  candidateSha: z.string().nullable(),
+  overriddenRuleIds: z.array(z.string().min(1)).min(1),
+  justification: z.string().trim().min(16).max(2000),
+});
+export type RadarOverrideLineRecord = z.infer<typeof RadarOverrideLine>;
+
+export const RadarLedgerLine = z.discriminatedUnion("kind", [RadarAlertLine, RadarOverrideLine]);
+export type RadarLedgerLineRecord = z.infer<typeof RadarLedgerLine>;
+
+export const RadarAcceptGateResult = z.object({
+  ok: z.boolean(),
+  blocked: z.boolean(),
+  criticalBlockers: z.array(z.string()),
+  criticalRuleIds: z.array(z.string()),
   warnings: z.array(z.string()),
   failCount: z.number().int().nonnegative(),
   warnCount: z.number().int().nonnegative(),
-  unverifiedCount: z.number().int().nonnegative(),
+  discardedCount: z.number().int().nonnegative(),
   alertKey: z.string().nullable(),
+  headSha: z.string().nullable(),
 });
-export type RadarSoftGateResultRecord = z.infer<typeof RadarSoftGateResult>;
+export type RadarAcceptGateResultRecord = z.infer<typeof RadarAcceptGateResult>;
 
 export const radarEventsRead = defineRpc({
   name: "radar.events.read",
   input: z.object({
     roomId: z.string().min(1),
     agentId: z.string().min(1).optional(),
+    severity: z.enum(["WARN", "FAIL"]).optional(),
+    ruleId: z.string().min(1).optional(),
+    gate: RadarGate.optional(),
+    includeOverrides: z.boolean().optional(),
     limit: z.number().int().min(1).max(200).optional(),
   }),
   output: z.object({
+    alerts: z.array(RadarAlertLine).default([]),
+    overrides: z.array(RadarOverrideLine).default([]),
     events: z.array(RadarEventRecord),
   }),
 });

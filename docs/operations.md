@@ -403,7 +403,7 @@ sweep that never burns tokens while you are AFK.
 ### Telling, handback and zero-token monitoring
 
 ```sh
-alliance-work tell <agent-id> (--file <path> | <message...>) [--interrupt]
+alliance-work tell <agent-id> (--file <path> | <message...>) [--caller NAME] [--interrupt]
 alliance-work handback [--agent ID] --phase active|review|blocked|waiting|archived --reason TEXT
 ```
 
@@ -412,8 +412,10 @@ alliance-work handback [--agent ID] --phase active|review|blocked|waiting|archiv
   `--file` reads a regular UTF-8 file up to 256 KiB (symlinks refused). Refuses empty messages, bare
   `-` (preventing stdin hangs), unknown/archived members, missing checkouts and permission-blocked
   members. A **Supervisor** may call `tell` only to report up to **Director** (or legacy HQ)—never
-  to steer `lead`, `peer` or `lens`. Automatically appends any pending compaction regrounding or
-  effort-floor notice once.
+  to steer `lead`, `peer` or `lens`. Passing `--caller poke` (for the Paseo MCP Gateway) refuses
+  non-Director/HQ targets and wraps the prompt with the mandatory Poke JSON status contract
+  (`{"status", "p0_repo", "active_lead", "human_tradeoff_required"}`, validated by `parsePokeReply()`).
+  Automatically appends any pending compaction regrounding or effort-floor notice once.
 - **`handback`:** records lightweight member phase (`active`, `review`, `blocked`, `waiting`,
   `archived`) and reason without spawning auto-continuation loops. Authorized for the member itself,
   its responsible owner chain, same-room Director/HQ, or the Human. Setting `active` clears prior
@@ -429,12 +431,12 @@ alliance-work handback [--agent ID] --phase active|review|blocked|waiting|archiv
   directly—appending zero-prompt Director/HQ alert cards (`timeline.append`) on verified `FAIL`s
   without waking Director on a timer or auto-spawning a Supervisor.
 
-### Plugin Radar engine and Soft Accept Gate
+### Plugin Radar engine and Conditional Hard Gate
 
 Continuous 24/7 monitoring runs inside the Alliance Work Paseo plugin daemon (`index.server.ts`,
 `server/radar-engine.ts`, `server/radar-rules.ts`, `server/radar-judge.ts`) for 100% of rooms using
 **PA1 (stateless 1-shot daemon judge)**—with **zero timer polling**, **zero auto-spawned
-Supervisor**, and **zero steering** of `lead`, `peer` or `lens`:
+Supervisor**, and **zero prompt/turn injection** into `director`, `lead`, `peer` or `lens`:
 
 - **Layer 1 (0-token deterministic sensors):** hooks into `NativeActivityMonitor` plus 4 native
   plugin lifecycle boundaries to catch mechanical signals (`tool-loop`, `silent-hang`,
@@ -444,8 +446,14 @@ Supervisor**, and **zero steering** of `lead`, `peer` or `lens`:
   2. **`scan`** (`NativeActivityMonitor` anomaly or `drift_check` milestone) → `room-radar:scan` (9 checks)
   3. **`handback` + `diff`** (`memberHandback --phase review` + `agent.turn.after` of workers AND
      Director/HQ) → `room-radar:handback` (6 checks) + `decision-radar:diff` (11 `DIFF_CODE` checks)
-  4. **`accept` Soft Gate** (`memberAcceptCheck` / `accept --dry-run` + `memberDisposition`) → surfaces
-     active `radarWarnings` and Director/HQ alert cards without hard-blocking `alliance-work accept`.
+  4. **`accept` Conditional Hard Gate** (`memberAcceptCheck` / `accept --dry-run` + `memberDisposition`) →
+     **hard-blocks** `accept` on evidence-bound `FAIL`s for the **4 critical rules**
+     (`dropped_objection_or_risk`, `unsafe_state_mutation_or_blast_radius` [alias
+     `unsafe_state_mutation`], `test_or_contract_hollowing`, `evidence_lacks_support`) unless
+     **Director / legacy HQ / Human** supplies `--override-radar "<technical justification >=16 chars>"`
+     (audited in `rooms.sqlite`, `dispositions/*.json` and `radar/events.jsonl`; `lead`/`peer`/`lens`/
+     `supervisor` are refused). Non-critical `FAIL`/`WARN` and critical `WARN` remain non-blocking
+     `radarWarnings` + passive Director/HQ alert cards.
 - **Layer 2 (stateless 1-shot LLM judge):** captures a bounded read-only snapshot (`gate`, `roomId`,
   `agentId`, `role`, brief, recent timeline, handback reason, `git diff base..HEAD`, `headSha`, and
   Layer 1 signals), invokes a 1-shot validated JSON evaluation using the `radar` tier in
@@ -454,17 +462,55 @@ Supervisor**, and **zero steering** of `lead`, `peer` or `lens`:
 - **Ruleset:** embeds all **20 Room-Radar checks** (15 original + 5 extensions across `scan`,
   `handback`, `brief`) and all **11 Decision-Radar checks** (8 original `DIFF_CODE` + 3 extensions),
   also shipped as `alliance-room-radar` and `alliance-decision-radar` skills.
-- **2 code-enforced operating invariants:**
-  1. **`evidence_bound_verdict`:** every `FAIL` verdict missing concrete primary evidence (`path:line`,
-     commit SHA, or command/log excerpt) is downgraded automatically in code to `UNVERIFIED_RISK`
-     with one smallest verification step.
-  2. **`signal_only_escalation`:** clean `PASS` runs stay completely silent (zero Director/HQ alert
-     cards or prompts); only `FAIL` / actionable warnings emit deduplicated zero-prompt
-     `alliance-alert` cards onto the Director/HQ timeline (visible directly to the Human even if a
-     coordinator summary omits them).
-- **Atomic ledger:** every Radar evaluation appends atomically (owner-only `0600`/`0700`) to
-  `<allianceHome>/rooms/<roomId>/radar/events.jsonl` for Director review and on-demand Supervisor
-  post-sprint audits.
+- **2 strict code-enforced Demon invariants:**
+  1. **`evidence_bound_verdict`:** EVERY `WARN` and `FAIL` verdict must cite concrete primary
+     evidence (`path:line`, commit SHA, unified diff hunk, or verified multi-field command/log
+     excerpt). Any `WARN` or `FAIL` lacking concrete primary evidence is **auto-discarded** in code
+     (counted in `discardedCount`, never emitted to `events.jsonl`, cards, or accept gates). System 1
+     outputs calibrated numeric probabilities only and never emits `WARN`/`FAIL` directly.
+  2. **`signal_only_escalation`:** strictly locked to `card-only` + passive Conditional Hard Gate
+     everywhere—**zero prompt/turn injection** into workers, Leads, or Director (saving
+     `"card-and-turn"` is rejected; legacy on-disk `"card-and-turn"` configs coerce read-only to
+     `"card-only"`). Clean `PASS` runs stay completely silent; confirmed `FAIL`s emit deduplicated
+     zero-prompt `alliance-alert` cards onto the Director/HQ timeline.
+- **Standardized flat v2 JSONL ledger:** backed findings and overrides append atomically
+  (owner-only `0600`/`0700`, 1 self-contained Zod-validated JSON object per line, zero `PASS` lines)
+  to `<allianceHome>/rooms/<roomId>/radar/events.jsonl` as `kind: "radar_alert"` and
+  `kind: "radar_override"`. `radar.events.read` returns `{ alerts, overrides, events }` (expanding
+  legacy v1 ledger lines with backwards compatibility) for Director review, Paseo MCP Gateway
+  `get_radar_alerts`, and on-demand Supervisor post-sprint audits.
+
+### Observer pipeline and srcwalk sweep
+
+Alliance Work pairs fast typed **System 1** triage with strong **System 2** verification,
+configurable in **Alliance Work → Observer** (or `<allianceHome>/observer-config.json`; saving
+changes or testing unsaved endpoints/keys requires the host admin passphrase):
+
+- **System 1 (`/v1/decisions` & Jev):** optional Decision Model triage (`openai-decisions`
+  `/v1/decisions` or `jev-native`) outputs calibrated numeric probabilities for all 31 typed Radar
+  questions with Layer-0 math offloading and ANSI/secret scrubbing (never emitting unbacked
+  `WARN`/`FAIL` directly). Endpoints must use `https://` or loopback `http://`; API
+  keys live separately in owner-only `0600` `<allianceHome>/credentials/observer.json` and are never
+  echoed in RPCs, logs, reports or alert cards.
+- **System 2 (Strong verifier):** candidates exceeding `escalateProbability` or
+  `urgencyThreshold` escalate to a strong reasoning verifier—resolving `observer-verify` →
+  `review-architecture` → `orchestrate` in `routing.json` (preferring Opus / Neon at `high`+ effort
+  across `claude`, `agy`, `codex`, `pi`; weak/fast model pins are refused). Escalation policy is
+  locked to **`card-only`** (signal-only invariant—zero turn/prompt injection). Modes: `stateless`
+  (default), `supervisor` (idle Supervisor handoff), or `off` (System 1 stays internal telemetry;
+  only evidence-backed Layer-1 findings persist). Degraded System 2 runs auto-discard unbacked
+  probabilities (`discardedCount`, never claiming clean `PASS`) and preserve both Demon invariants.
+- **Repository sweep (`srcwalk`) & CLI:**
+
+```sh
+alliance-work observer status [--json]
+alliance-work observer test [--json]
+alliance-work observer scan [path] [--max-chunks N] [--force] [--json]
+```
+
+`observer scan` partitions dependency neighborhoods with `srcwalk deps` (automatically falling back
+to a built-in import graph when `srcwalk` is unavailable), bounded by `maxChunksPerSweep`,
+`maxFilesPerChunk`, `maxChunkBytes` and `idleOnly` (override busy deferral with `--force`).
 
 **Removed legacy commands:** `autonomy`, `heartbeat`, `wakeups`, `wait`, `jobs`,
 `maintenance run/hold/resume`, `usage`, `metrics`, `members keep` and the remote GitHub
@@ -519,7 +565,7 @@ Every delegated lane ends with an explicit CLI decision—a completed turn never
 
 ```sh
 alliance-work verify --scenario NAME [--kind test|runtime|analysis] [--base BASE_SHA] -- COMMAND [ARGS...]
-alliance-work accept --agent ID --report /abs/report.json [--checkout DIR] [--product /abs/journey.json] [--integration /abs/plan.json] [--dry-run]
+alliance-work accept --agent ID --report /abs/report.json [--checkout DIR] [--product /abs/journey.json] [--integration /abs/plan.json] [--override-radar TEXT] [--dry-run]
 alliance-work reject --agent ID --reason TEXT [--rework TEXT | --park]
 alliance-work close --agent ID[,ID...] --reason TEXT
 ```
@@ -533,9 +579,17 @@ Rules enforced by `server/authority.ts` and `server/runtime.ts`:
 - **Technical vs product scope:** Peer, Lens and Supervisor lanes close on technical acceptance
   (`accept --report`). Lead and Director/HQ lanes require product acceptance (`accept --report ...
   --product`) or Human disposition.
-- **Soft Accept Gate:** `accept --dry-run` (`members.accept_check`) and `accept` (`members.disposition`)
-  surface active `radarWarnings` for the candidate `(agentId, headSha)` without hard-blocking
-  `accept`, giving the owner/Human full visibility alongside Director timeline alert cards.
+- **Conditional Hard Gate & `--override-radar`:** `accept --dry-run` (`members.accept_check`) and
+  `accept` (`members.disposition`) **hard-block** on evidence-bound `FAIL`s for the 4 critical Radar
+  rules (`dropped_objection_or_risk`, `unsafe_state_mutation_or_blast_radius` [alias
+  `unsafe_state_mutation`], `test_or_contract_hollowing`, `evidence_lacks_support`). Only **Director /
+  legacy HQ / Human** may override a critical blocker with
+  `--override-radar "<technical justification >=16 non-whitespace chars>"` (`lead`, `peer`, `lens`,
+  `supervisor` are refused); committed overrides write a dual durable audit trail to `rooms.sqlite`
+  (`lastAcceptance.radarOverride` + `member.radarOverride`), `dispositions/*.json`, and
+  `rooms/<id>/radar/events.jsonl` (`kind: "radar_override"`). Non-critical `FAIL`/`WARN` and critical
+  `WARN` remain non-blocking `radarWarnings`. `--dry-run` performs zero SQLite, JSONL, or disposition
+  writes.
 - **Candidate & worktree binding:** `accept` verifies the `verify` report against the member's
   checkout (never a turn log), refuses mid-turn or stale candidates, and automatically resolves a
   verified Git worktree belonging to the same canonical repository (`git-common-dir`, recording both
@@ -575,8 +629,10 @@ report bound to the integrated candidate plus a JSON journey statement:
 alliance-work accept --agent LEAD_ID --report /absolute/runtime/report.json --product /absolute/journey.json --dry-run
 ```
 
-`--dry-run` evaluates every candidate, contributor and integration blocker without mutating state
-and prints `{ "dryRun": true, "ok": boolean, "blockers": [...], "radarWarnings"?: [...] }` (nonzero exit if blocked; `radarWarnings` are non-blocking soft gate findings).
+`--dry-run` evaluates every candidate, contributor, integration, and Radar Conditional Hard Gate
+blocker without mutating SQLite, JSONL, or disposition files and prints
+`{ "dryRun": true, "ok": boolean, "blockers": [...], "radarWarnings"?: [...] }` (nonzero exit if
+blocked; `radarWarnings` are non-blocking soft findings).
 Product acceptance checks that all accepted direct children contributed cleanly to the final
 candidate (each Git contributor runs `verify --base BASE_SHA`; use `--integration PLAN.json` for
 squash, cherry-pick, copied files or non-code reviews).
@@ -611,17 +667,26 @@ prints the JSON schemas):
 ```sh
 alliance-work obligations add --file obligation.json
 alliance-work obligations action --file action.json
-alliance-work obligations list [--owner ID|Human]
+alliance-work obligations list [--owner ID|Human] [--room ID] [--scope p0|milestone|backlog] [--milestone NAME] [--include-dormant] [--all]
+alliance-work obligations milestone [get | set NAME | clear] [--room ID]
 alliance-work obligations history --key KEY
 ```
 
-`ownerId: null` represents Human ownership. `action.json` carries `key`, current `ownerId`, CAS
-`revision`, `action` (`observe`, `reconcile`, `handoff`, `fulfill`, `cancel`) and `evidence`
-(absolute regular file ≤ 4 MiB, no symlinks, SHA-256 recorded). `fulfill` requires all prerequisites
-to hold unexpired `observe` receipts; `reconcile` updates premises and clears stale observations.
-Open obligations survive session archive/restart in `rooms.sqlite` and keep `lifecycle.state` held
-(`open-obligations:N`) until fulfilled, canceled or handed off. Back up `rooms.sqlite` together with
-its WAL.
+Obligations partition by `scope` (`p0` | `milestone` | `backlog`), `milestone`, `priority`
+(`p0` | `p1` | `p2`) and `state` (`open` | `dormant` | `fulfilled` | `canceled`). Default
+`obligations list` returns **only active `open` P0 + Active Milestone** items (excluding `backlog`,
+inactive milestones, `dormant`, `fulfilled` and `canceled` so Director context never bloats). Open
+items with no activity for **> 24 hours** auto-transition to `dormant` (via watcher sweep or lazy
+on-read, read-only safe) with a compact archive digest in `rooms/<id>/obligations-archive.jsonl`
+(`0600`) and `kv`. `ownerId: null` represents Human ownership. `action.json` carries `key`, current
+`ownerId`, CAS `revision`, `action` (`observe`, `reconcile`, `handoff`, `reopen`, `fulfill`,
+`cancel`) and `evidence` (absolute regular file ≤ 4 MiB, no symlinks, SHA-256 recorded). Dormant
+items wake on explicit `reopen` or implicitly on `observe`/`reconcile`/`handoff` (and refuse direct
+`fulfill` until fresh evidence is recorded). `fulfill` requires all prerequisites to hold unexpired
+`observe` receipts; `reconcile` updates premises and clears stale observations. Active `open`
+obligations survive session archive/restart in `rooms.sqlite` and keep `lifecycle.state` held
+(`open-obligations:N`) until fulfilled, canceled, dormant or handed off. Back up `rooms.sqlite`
+together with its WAL.
 
 ## Roles, SLP prompts and creation gates
 
@@ -652,10 +717,12 @@ reporting rules for every reply from Director/HQ to the Human:
   raw SHA-1/SHA-256) is forbidden unless the Human explicitly asks with `--verbose` or a debug
   command; verbose self-justifications ("cosplay giải trình dài dòng") and trivial step enumeration
   are forbidden.
-- **Dedicated report storage:** Alliance provisions `<allianceHome>/reports/` (`~/.alliance-work/reports/`,
+- **Dedicated report storage & Poke caller contract:** Alliance provisions `<allianceHome>/reports/` (`~/.alliance-work/reports/`,
   mode `0700`, exposed via `ALLIANCE_REPORTS_DIR` and room instructions). Deep technical details,
   diffs, hashes and command logs are written to `.alliance-work/reports/<report>.md`, with only a
-  short path/link returned to the Human.
+  short path/link returned to the Human. When called via `alliance-work tell --caller poke`,
+  Director/HQ replies with only `{"status", "p0_repo", "active_lead", "human_tradeoff_required"}`
+  (plus at most one short question line when `human_tradeoff_required` is `true`).
 
 `room/policies/owner-duties.md` embeds:
 
@@ -699,6 +766,15 @@ merge conflicts at integration.
   second concurrent active writable `lead`/`peer` in the same checkout is refused. Use Paseo
   `create_workspace` (`isolation: "worktree"`) or `paseo agent run --new-workspace local` for
   isolated git worktrees. Read-only `lens` and `supervisor` sessions may share any checkout.
+- **Scratch `cwd` refusal & ephemeral workspace auto-archive:** spawning a non-root member (`lead`,
+  `peer`, `lens`, `supervisor`) with a raw scratch/temp `cwd` (`/tmp`, `/var/tmp`, `os.tmpdir()`,
+  or `$ALLIANCE_SCRATCH` / `alliance-<uid>`) from a persistent project is refused so junk Paseo
+  projects are never created—keep `cwd` on the project repo or open a Paseo worktree via
+  `create_workspace` (`isolation: "worktree"`), and store scratch files in `$ALLIANCE_SCRATCH` /
+  `$TMPDIR`. When the last unarchived agent in an ephemeral Paseo workspace (worktree or
+  scratch/temp workspace) is archived, the plugin automatically archives that empty workspace while
+  never auto-archiving persistent user project directories (`archive_workspace` stays denied to LLM
+  roles).
 - **Non-Alliance children & no-approval mode:** children spawned by Alliance members on non-Alliance
   providers (`claude/...`, `codex/...`) are refused. Every role except `director` / `hq` launches in
   its harness's no-approval mode (`claude: bypassPermissions`, `codex: full-access`, `devin: bypass`,
@@ -768,7 +844,7 @@ surfaces an `effortWarning` in `status`, the Rooms UI, regrounding and Observer 
 Structured three-layer routing lives in `<home>/routing.json` (guidance, not a hard limit; install
 seeds it from `room/routing.json` only when absent and updates never overwrite it). Each capability
 tier (`orchestrate`, `code-standard`, `code-hard`, `review-correctness`, `review-architecture`,
-`review-challenge`, `radar`, `mechanical`) declares an ordered fallback chain of `{ harness, model, effort? }`
+`review-challenge`, `observer-verify`, `radar`, `mechanical`) declares an ordered fallback chain of `{ harness, model, effort? }`
 entries plus optional `effortFloor`, `count`, and `crossFamily` diversity:
 
 - **Live-filtered & quota-aware resolution:** when opening HQ/Lead (or running
@@ -868,7 +944,10 @@ or revocations.
 Each Alliance session opens with a private scratch directory under
 `/var/tmp/alliance-<uid>/<installation>/<room>/<agent>` (`TMPDIR` and `ALLIANCE_SCRATCH`; override
 root with absolute `ALLIANCE_SCRATCH_ROOT`). Keep builds, clones and large test data in scratch and
-keep room artifacts concise.
+keep room artifacts concise; never pass `/tmp`, `/var/tmp` or `$ALLIANCE_SCRATCH` as a child
+agent's `cwd` (use repo `cwd` or `create_workspace(isolation: "worktree")`). Empty ephemeral Paseo
+workspaces (worktrees and scratch/temp workspaces) auto-archive once their last agent archives,
+while persistent user project directories are never auto-archived.
 
 Run `alliance-work scratch clean [SUBPATH]` inside an agent session to empty that session's own
 scratch (or one subpath inside it; links are removed, never followed). Before deleting, `scratch clean`
@@ -909,5 +988,5 @@ harness, disposable Paseo maintenance and real-model handback checks remain loca
 immutable. To dispatch manually:
 
 ```sh
-gh workflow run release.yml --repo haohao3k/alliance-work --ref main -f tag=v0.3.2
+gh workflow run release.yml --repo haohao3k/alliance-work --ref main -f tag=v0.4.0
 ```

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
 import { lstat, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { promisify } from "node:util";
 import type { PaseoApi } from "@getpaseo/client";
 import { ensureReportsDir, reportsDirPath } from "../scripts/hq-workspace.mjs";
 import { launchPlan } from "../scripts/launch.mjs";
@@ -19,11 +21,13 @@ import { type MemberRecord, RoomStore } from "../server/store";
 import { setStoreMarker } from "../server/store-compat.mjs";
 import { AllianceWatcher, APPROVAL_TIMEOUT_MS, STALL_TIMEOUT_MS } from "../server/watcher";
 import { bindingFor } from "../shared/account-select";
-import { DecisionActor, Member, Role } from "../shared/contracts";
+import { DecisionActor, Member, parsePokeReply, Role } from "../shared/contracts";
 import { decisionActorLabel } from "../shared/disposition-display.mjs";
 import { isBelowEffortFloor } from "../shared/model-rules.mjs";
 import { agentTitle, namingInstruction } from "../shared/naming";
 import { temporary } from "./temp";
+
+const exec = promisify(execFile);
 
 const executables = { codex: "/usr/bin/false", claude: "/usr/bin/false", pi: "/usr/bin/false" };
 
@@ -471,4 +475,172 @@ test("director naming, effort floor, model choice, and lessons cap match owner-c
   // Verify Member schema accepts director role cleanly.
   assert.equal(Member.shape.role.safeParse("director").success, true);
   assert.equal(Member.shape.role.safeParse("hq").success, true);
+});
+
+test("Poke MCP caller contract wraps Director/HQ tells, refuses non-Director targets, validates parsePokeReply(), and exposes CLI flags", async (t) => {
+  const dir = await temporary("alliance-poke-contract-");
+  const home = join(dir, "home");
+  const repo = join(dir, "repo");
+  await mkdir(repo, { recursive: true });
+  await prepareProfiles({ home, isolatedRoot: join(dir, "profiles"), executables });
+  const runtime = await new AllianceRuntime(home).ready();
+  t.after(() => runtime.close());
+
+  const agents: Record<string, any> = {
+    "dir-1": { id: "dir-1", status: "idle", archivedAt: null, pendingPermissions: [] },
+    "hq-1": { id: "hq-1", status: "idle", archivedAt: null, pendingPermissions: [] },
+    "lead-1": { id: "lead-1", status: "idle", archivedAt: null, pendingPermissions: [] },
+    "peer-1": { id: "peer-1", status: "idle", archivedAt: null, pendingPermissions: [] },
+  };
+  const { api, sent } = fakePaseo(agents);
+  const room = await runtime.createRoom({ cwd: repo, title: "Poke Repo", mission: "m" }, api);
+
+  const seed = (id: string, role: MemberRecord["role"], parentId: string | null = null) =>
+    runtime.store.saveMember({
+      id,
+      roomId: room.id,
+      role,
+      provider: `alliance-codex-${role}`,
+      parentId,
+      assignment: join(dir, `${id}.md`),
+      cwd: repo,
+      lastOutcome: null,
+      resultPath: null,
+      decision: "open",
+      decisionEvidence: null,
+      handbackPhase: "active",
+      launchKey: null,
+      launchHash: null,
+    });
+
+  seed("dir-1", "director");
+  seed("hq-1", "hq");
+  seed("lead-1", "lead", "dir-1");
+  seed("peer-1", "peer", "lead-1");
+
+  // 1. Poke caller wraps prompt for Director & legacy HQ
+  const dirRes = await runtime.tell("dir-1", "status check", { caller: "poke" }, api);
+  assert.equal(dirRes.sent, true);
+  assert.match(sent.at(-1)?.text ?? "", /\[Caller: poke — Paseo MCP Gateway\]/);
+  assert.match(sent.at(-1)?.text ?? "", /"human_tradeoff_required": false/);
+  assert.match(sent.at(-1)?.text ?? "", /\nstatus check$/);
+
+  const hqRes = await runtime.tell("hq-1", "legacy status check", { caller: "POKE" }, api);
+  assert.equal(hqRes.sent, true);
+  assert.match(sent.at(-1)?.text ?? "", /\[Caller: poke — Paseo MCP Gateway\]/);
+
+  // 2. Poke caller refuses non-Director/HQ targets (lead & peer)
+  await assert.rejects(
+    runtime.tell("lead-1", "status check", { caller: "poke" }, api),
+    /Caller "poke" may only message the singleton Director\/HQ, not lead lead-1/,
+  );
+  await assert.rejects(
+    runtime.tell("peer-1", "status check", { caller: "poke" }, api),
+    /Caller "poke" may only message the singleton Director\/HQ, not peer peer-1/,
+  );
+
+  // Non-poke callers continue targeting leads normally without Poke wrapper
+  await runtime.tell("lead-1", "normal message", { caller: "cli" }, api);
+  assert.equal(sent.at(-1)?.text, "normal message");
+
+  // 3. parsePokeReply() validation matrix
+  const okNoTradeoff = parsePokeReply(
+    '{"status": "In Progress", "p0_repo": "alliance-work", "active_lead": "lead-1", "human_tradeoff_required": false}',
+  );
+  assert.equal(okNoTradeoff.ok, true);
+  assert.equal(okNoTradeoff.block?.status, "In Progress");
+  assert.equal(okNoTradeoff.question, null);
+
+  const okFencedTradeoff = parsePokeReply(
+    [
+      "```json",
+      '{"status": "Blocked", "p0_repo": "alliance-work", "active_lead": "lead-1", "human_tradeoff_required": true}',
+      "```",
+      "Should we ship v0.4.0 without optional Devin checks?",
+    ].join("\n"),
+  );
+  assert.equal(okFencedTradeoff.ok, true);
+  assert.equal(okFencedTradeoff.block?.human_tradeoff_required, true);
+  assert.equal(okFencedTradeoff.question, "Should we ship v0.4.0 without optional Devin checks?");
+
+  const missingJson = parsePokeReply("Everything is fine, no JSON here.");
+  assert.equal(missingJson.ok, false);
+  assert.match(missingJson.error ?? "", /Missing Poke JSON/);
+
+  const malformedJson = parsePokeReply('```json\n{"status": "Done", bad}\n```');
+  assert.equal(malformedJson.ok, false);
+  assert.match(malformedJson.error ?? "", /Malformed Poke JSON/);
+
+  const missingQuestion = parsePokeReply(
+    '{"status": "Blocked", "p0_repo": "alliance-work", "active_lead": "lead-1", "human_tradeoff_required": true}',
+  );
+  assert.equal(missingQuestion.ok, false);
+  assert.match(missingQuestion.error ?? "", /exactly one short question/);
+
+  const multiParagraphChatter = parsePokeReply(
+    [
+      '{"status": "Blocked", "p0_repo": "alliance-work", "active_lead": "lead-1", "human_tradeoff_required": true}',
+      "First line of verbose explanation.",
+      "Second paragraph of chatter.",
+    ].join("\n"),
+  );
+  assert.equal(multiParagraphChatter.ok, false);
+
+  const tooLongQuestion = parsePokeReply(
+    `{"status": "Blocked", "p0_repo": "alliance-work", "active_lead": "lead-1", "human_tradeoff_required": true}\n${"q".repeat(301)}`,
+  );
+  assert.equal(tooLongQuestion.ok, false);
+
+  // 4. recoveryContext() & rooms.list expose active P0/milestone obligations only (exclude backlog)
+  await runtime.obligations.add(
+    {
+      key: "p0-item",
+      roomId: room.id,
+      ownerId: "dir-1",
+      assignment: join(dir, "dir-1.md"),
+      authority: "Director",
+      nextAction: "Check release",
+      closeWhen: "Verified",
+      scope: "p0",
+      priority: "p0",
+    },
+    api,
+  );
+  await runtime.obligations.add(
+    {
+      key: "backlog-item",
+      roomId: room.id,
+      ownerId: "dir-1",
+      assignment: join(dir, "dir-1.md"),
+      authority: "Director",
+      nextAction: "Later",
+      closeWhen: "Done later",
+      scope: "backlog",
+      priority: "p2",
+    },
+    api,
+  );
+  const recovery = await runtime.recoveryContext("dir-1");
+  assert.match(recovery, /Active P0\/milestone obligations: p0-item\[p0\]/);
+  assert.doesNotMatch(recovery, /backlog-item/);
+
+  const listed = await runtime.list(api, { readOnly: true });
+  assert.deepEqual(
+    listed.obligations.map((o) => o.key),
+    ["p0-item"],
+  );
+
+  // 5. CLI help advertises --caller, --override-radar, and obligations scope/milestone flags
+  const cliPath = join(projectRoot, "scripts", "cli.mjs");
+  const [{ stdout: tellHelp }, { stdout: acceptHelp }, { stdout: obsHelp }] = await Promise.all([
+    exec(process.execPath, [cliPath, "tell", "--help"]),
+    exec(process.execPath, [cliPath, "accept", "--help"]),
+    exec(process.execPath, [cliPath, "obligations", "--help"]),
+  ]);
+  assert.match(tellHelp, /--caller NAME/);
+  assert.match(acceptHelp, /--override-radar/);
+  assert.match(obsHelp, /--scope p0\|milestone\|backlog/);
+  assert.match(obsHelp, /obligations milestone/);
+  assert.match(obsHelp, /--include-dormant/);
+  assert.match(obsHelp, /--all/);
 });

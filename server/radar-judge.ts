@@ -1,15 +1,27 @@
 import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import { access } from "node:fs/promises";
+import { agyCommand } from "../shared/agy-sandbox.mjs";
+import { allowedModel } from "../shared/model-rules.mjs";
+import {
+  isStrongObserverModel,
+  isWeakObserverModel,
+  OBSERVER_SYSTEM2_PROVIDERS,
+  type ObserverResolvedSystem2Record,
+  type ObserverSystem2ConfigRecord,
+  type ObserverSystem2EffortName,
+} from "../shared/observer-contracts";
 import {
   type RadarCheckVerdictRecord,
   RadarJudgeRawOutput,
   type RadarRuleDefinitionRecord,
   type RadarSnapshotRecord,
 } from "../shared/radar-contracts";
+import type { DecisionCheckEvaluation, Layer0NumericFacts } from "./decision-model";
+import { redactObserverSecret } from "./observer-config";
 import { profileEnvironment } from "./profile-environment.mjs";
 import { verifyProfile } from "./profile-integrity.mjs";
-import { enforceEvidenceBoundVerdict, RADAR_INVARIANTS } from "./radar-rules";
+import { enforceEvidenceBoundVerdict, normalizeRadarRuleId, RADAR_INVARIANTS } from "./radar-rules";
 import { redact } from "./redact";
 import { readRoutingConfig } from "./routing";
 
@@ -38,12 +50,41 @@ export interface RadarJudgeManifest {
   profiles: Record<string, RadarJudgeProfile>;
 }
 
+export type RadarCliHarness = "claude" | "agy" | "codex" | "pi";
+
 export interface ResolvedRadarRoute {
-  harness: "claude" | "codex" | "pi";
+  harness: RadarCliHarness;
   model: string;
   effort?: string;
   tierId: string;
   profile: RadarJudgeProfile;
+}
+
+export interface System2VerifierRunnerInput {
+  prompt: string;
+  snapshot: RadarSnapshotRecord;
+  flaggedChecks: readonly DecisionCheckEvaluation[];
+  rules: readonly RadarRuleDefinitionRecord[];
+  route: ResolvedRadarRoute | null;
+  system2Config: ObserverSystem2ConfigRecord;
+  signal?: AbortSignal;
+}
+
+export type System2VerifierRunner = (
+  input: System2VerifierRunnerInput,
+) => Promise<{ rawText: string; model?: string | null; effort?: string | null }>;
+
+export interface System2VerifierOutcome {
+  invoked: boolean;
+  mode: "system1-system2" | "degraded";
+  model: string | null;
+  effort: string | null;
+  summary: string;
+  verdicts: RadarCheckVerdictRecord[];
+  discardedCount: number;
+  confirmedFails: number;
+  dismissedFalsePositives: string[];
+  error: string | null;
 }
 
 export interface RadarJudgeRunnerInput {
@@ -63,10 +104,20 @@ export interface RadarJudgeOutcome {
   model: string | null;
   summary: string;
   verdicts: RadarCheckVerdictRecord[];
+  discardedCount: number;
   error: string | null;
 }
 
-const SUPPORTED_CLI_HARNESSES = new Set(["claude", "codex", "pi"]);
+const SUPPORTED_CLI_HARNESSES = new Set<string>(["claude", "codex", "pi"]);
+const SUPPORTED_SYSTEM2_HARNESSES = new Set<string>(OBSERVER_SYSTEM2_PROVIDERS);
+const SYSTEM2_STRONG_TIERS = ["observer-verify", "review-architecture", "orchestrate"] as const;
+const EFFORT_RANK: Record<string, number> = {
+  low: 1,
+  medium: 2,
+  high: 3,
+  xhigh: 4,
+  max: 5,
+};
 const PROFILE_ROLE_PREFERENCE = ["supervisor", "lens", "peer", "lead", "director", "hq"];
 
 function truncateBounded(text: string | null | undefined, maxChars: number): string {
@@ -114,7 +165,7 @@ export function buildRadarJudgePrompt(
     '{"summary":"concise 1-2 sentence summary (empty string if all PASS)","verdicts":[{"checkId":"<id from Active Checks>","status":"PASS|WARN|FAIL|UNVERIFIED_RISK","urgency":0,"evidence":"<primary path:line, commit SHA, or command/log excerpt; required for FAIL>","recommendation":"<concise action for coordinator>","verificationStep":"<smallest verification step when UNVERIFIED_RISK>"}]}',
     "Rules for output:",
     "- Only emit checkIds from Active Checks above.",
-    "- Every FAIL MUST include concrete primary evidence (`path:line`, commit SHA, or command/log/activity excerpt); otherwise use `UNVERIFIED_RISK` with a minimal `verificationStep`.",
+    "- EVERY WARN and FAIL MUST cite concrete primary evidence (`path:line`, commit SHA, unified diff hunk, or exact command/log excerpt); any WARN/FAIL lacking primary evidence is auto-discarded in code.",
     "- If there are no issues, return PASS verdicts (or empty verdicts) with empty summary.",
     "- Never instruct steering workers directly; recommendations are for the room coordinator/Human only.",
     "",
@@ -227,17 +278,189 @@ export async function resolveRadarJudgeRoute(
   return null;
 }
 
+function pickStrongEffort(
+  configuredEffort: ObserverSystem2EffortName,
+  candidateEffort?: string,
+  model?: string,
+): ObserverSystem2EffortName {
+  const embedded = /-(high|xhigh|max)$/i.exec(model ?? "")?.[1]?.toLowerCase();
+  const candidates = [configuredEffort, candidateEffort?.toLowerCase(), embedded].filter(
+    (v): v is ObserverSystem2EffortName => v === "high" || v === "xhigh" || v === "max",
+  );
+  let best: ObserverSystem2EffortName = configuredEffort;
+  for (const c of candidates) {
+    if ((EFFORT_RANK[c] ?? 0) > (EFFORT_RANK[best] ?? 0)) best = c;
+  }
+  return best;
+}
+
+/**
+ * Resolve System 2 Strong Reasoning Verifier route (Opus / Neon / strong tier at `high`+ effort).
+ * Priority:
+ * 1. Explicit Human-pinned strong provider+model (if non-weak, allowed, and profile verified).
+ * 2. Strong routing tiers: `observer-verify` -> `review-architecture` -> `orchestrate`
+ *    (pass 1 prefers strong models like `claude-opus-*` / `gemini-4-neon*`; pass 2 allows any non-weak model
+ *    in those strong tiers).
+ * NEVER falls back to `radar`, `mechanical`, or `economical` weak/fast tiers.
+ */
+export async function resolveSystem2VerifierRoute(
+  home: string,
+  root: string,
+  manifest: RadarJudgeManifest | null | undefined,
+  system2Config: ObserverSystem2ConfigRecord,
+): Promise<ResolvedRadarRoute | null> {
+  if (!manifest || Object.keys(manifest.profiles ?? {}).length === 0) return null;
+  const floorEffort = pickStrongEffort(system2Config.effort);
+
+  if (system2Config.provider && system2Config.model) {
+    const provider = system2Config.provider.trim();
+    const model = system2Config.model.trim();
+    if (
+      SUPPORTED_SYSTEM2_HARNESSES.has(provider) &&
+      allowedModel(provider, model) &&
+      !isWeakObserverModel(model)
+    ) {
+      const profile = await findVerifiedProfile(manifest, provider);
+      if (profile) {
+        return {
+          harness: provider as RadarCliHarness,
+          model,
+          effort: pickStrongEffort(floorEffort, undefined, model),
+          tierId: "pinned",
+          profile,
+        };
+      }
+    }
+    return null;
+  }
+
+  const routing = await readRoutingConfig(home, root).catch(() => null);
+  if (!routing) return null;
+
+  const tryTierPass = async (requireStrongMatch: boolean): Promise<ResolvedRadarRoute | null> => {
+    for (const tierId of SYSTEM2_STRONG_TIERS) {
+      const tier = routing.config.tiers.find((entry) => entry.id === tierId);
+      if (!tier) continue;
+      for (const candidate of tier.candidates) {
+        if (!SUPPORTED_SYSTEM2_HARNESSES.has(candidate.harness)) continue;
+        if (!allowedModel(candidate.harness, candidate.model)) continue;
+        if (isWeakObserverModel(candidate.model)) continue;
+        if (requireStrongMatch && !isStrongObserverModel(candidate.harness, candidate.model)) continue;
+        const profile = await findVerifiedProfile(manifest, candidate.harness);
+        if (!profile) continue;
+        return {
+          harness: candidate.harness as RadarCliHarness,
+          model: candidate.model,
+          effort: pickStrongEffort(floorEffort, candidate.effort, candidate.model),
+          tierId,
+          profile,
+        };
+      }
+    }
+    return null;
+  };
+
+  return (await tryTierPass(true)) ?? (await tryTierPass(false));
+}
+
+/** Resolve display metadata for the active System 2 strong model (for UI & `observer status`). */
+export async function resolveSystem2DisplayRoute(
+  home: string,
+  root: string,
+  manifest: RadarJudgeManifest | null | undefined,
+  system2Config: ObserverSystem2ConfigRecord,
+): Promise<ObserverResolvedSystem2Record | null> {
+  const verified = await resolveSystem2VerifierRoute(home, root, manifest, system2Config).catch(() => null);
+  if (verified) {
+    return {
+      harness: verified.harness,
+      model: verified.model,
+      effort: verified.effort ?? system2Config.effort,
+      tierId: verified.tierId,
+    };
+  }
+  const floorEffort = pickStrongEffort(system2Config.effort);
+  if (
+    system2Config.provider &&
+    system2Config.model &&
+    SUPPORTED_SYSTEM2_HARNESSES.has(system2Config.provider) &&
+    allowedModel(system2Config.provider, system2Config.model) &&
+    !isWeakObserverModel(system2Config.model)
+  ) {
+    return {
+      harness: system2Config.provider,
+      model: system2Config.model,
+      effort: pickStrongEffort(floorEffort, undefined, system2Config.model),
+      tierId: "pinned",
+    };
+  }
+  const routing = await readRoutingConfig(home, root).catch(() => null);
+  if (!routing) return null;
+  for (const tierId of SYSTEM2_STRONG_TIERS) {
+    const tier = routing.config.tiers.find((entry) => entry.id === tierId);
+    if (!tier) continue;
+    for (const candidate of tier.candidates) {
+      if (!SUPPORTED_SYSTEM2_HARNESSES.has(candidate.harness)) continue;
+      if (!allowedModel(candidate.harness, candidate.model)) continue;
+      if (isWeakObserverModel(candidate.model)) continue;
+      if (!isStrongObserverModel(candidate.harness, candidate.model)) continue;
+      return {
+        harness: candidate.harness,
+        model: candidate.model,
+        effort: pickStrongEffort(floorEffort, candidate.effort, candidate.model),
+        tierId,
+      };
+    }
+  }
+  return null;
+}
+
 export function buildCliCommand(route: ResolvedRadarRoute): { executable: string; args: string[] } {
   if (route.harness === "claude") {
     return {
       executable: route.profile.executable,
-      args: ["-p", "--output-format", "json", "--model", route.model, "--max-turns", "1", "--tools", ""],
+      args: [
+        "-p",
+        "--output-format",
+        "json",
+        "--model",
+        route.model,
+        "--max-turns",
+        "1",
+        "--tools",
+        "",
+        ...(route.effort ? ["--effort", route.effort] : []),
+      ],
     };
+  }
+  if (route.harness === "agy") {
+    const hasEmbeddedEffort = /-(low|medium|high|xhigh|max)$/i.test(route.model);
+    const agyArgs = [
+      "-p",
+      "--output-format",
+      "json",
+      "--mode",
+      "plan",
+      "--sandbox",
+      "--disable-slash-commands",
+      "--model",
+      route.model,
+      ...(route.effort && !hasEmbeddedEffort ? ["--effort", route.effort] : []),
+    ];
+    return agyCommand(route.profile.executable, agyArgs);
   }
   if (route.harness === "codex") {
     return {
       executable: route.profile.executable,
-      args: ["exec", "--sandbox", "read-only", "--model", route.model, "-"],
+      args: [
+        "exec",
+        "--sandbox",
+        "read-only",
+        "--model",
+        route.model,
+        ...(route.effort ? ["-c", `model_reasoning_effort=${JSON.stringify(route.effort)}`] : []),
+        "-",
+      ],
     };
   }
   return {
@@ -252,6 +475,7 @@ export function buildCliCommand(route: ResolvedRadarRoute): { executable: string
       "--no-context-files",
       "--model",
       route.model,
+      ...(route.effort ? ["--thinking", route.effort] : []),
     ],
   };
 }
@@ -348,11 +572,15 @@ function extractJsonCandidates(rawText: string): string[] {
   if (!trimmed) return [];
   const candidates: string[] = [trimmed];
 
-  // Unwrap Claude CLI `--output-format json` envelope `{ result: "..." }`
+  // Unwrap Claude / AGY CLI `--output-format json` envelope `{ result | response | text | content: "..." }`
   try {
-    const outer = JSON.parse(trimmed) as { result?: unknown };
-    if (outer && typeof outer === "object" && typeof outer.result === "string") {
-      candidates.unshift(outer.result.trim());
+    const outer = JSON.parse(trimmed) as Record<string, unknown>;
+    if (outer && typeof outer === "object") {
+      for (const field of ["result", "response", "text", "content"] as const) {
+        if (typeof outer[field] === "string" && outer[field].trim()) {
+          candidates.unshift(outer[field].trim());
+        }
+      }
     }
   } catch {
     /* Not a direct JSON envelope; fall through to fenced/brace extraction. */
@@ -378,7 +606,13 @@ function extractJsonCandidates(rawText: string): string[] {
 export function parseRadarJudgeOutput(
   rawText: string,
   allowedRules: readonly RadarRuleDefinitionRecord[],
-): { summary: string; verdicts: RadarCheckVerdictRecord[] } {
+  options: { source?: "layer2" | "system2"; secret?: string | null } = {},
+): {
+  summary: string;
+  verdicts: RadarCheckVerdictRecord[];
+  discardedCount: number;
+  discardedCheckIds: string[];
+} {
   const allowedById = new Map(allowedRules.map((rule) => [rule.id, rule]));
   let parsedOutput: ReturnType<typeof RadarJudgeRawOutput.safeParse> | null = null;
 
@@ -399,27 +633,330 @@ export function parseRadarJudgeOutput(
     throw new Error("Radar judge returned invalid or non-schema JSON");
   }
 
+  const scrub = (text: string) => redactObserverSecret(text, options.secret);
+  const verdictSource = options.source ?? "layer2";
   const deduped = new Map<string, RadarCheckVerdictRecord>();
+  const discardedCheckIds: string[] = [];
+  let discardedCount = 0;
   for (const item of parsedOutput.data.verdicts) {
-    const rule = allowedById.get(item.checkId);
+    const rule = allowedById.get(normalizeRadarRuleId(item.checkId));
     if (!rule) continue;
-    const verdict: RadarCheckVerdictRecord = enforceEvidenceBoundVerdict({
+    const verdict = enforceEvidenceBoundVerdict({
       checkId: rule.id,
       suite: rule.suite,
       status: item.status,
       urgency: item.urgency,
-      evidence: redact(item.evidence.trim()),
-      recommendation: redact(item.recommendation.trim()),
-      source: "layer2",
-      ...(item.verificationStep?.trim() ? { verificationStep: redact(item.verificationStep.trim()) } : {}),
+      evidence: scrub(item.evidence.trim()),
+      recommendation: scrub(item.recommendation.trim()),
+      source: verdictSource,
+      ...(item.verificationStep?.trim() ? { verificationStep: scrub(item.verificationStep.trim()) } : {}),
     });
+    if (verdict === null) {
+      discardedCount += 1;
+      discardedCheckIds.push(rule.id);
+      continue;
+    }
     deduped.set(rule.id, verdict);
   }
 
   return {
-    summary: redact(parsedOutput.data.summary.trim()),
+    summary: scrub(parsedOutput.data.summary.trim()),
     verdicts: [...deduped.values()],
+    discardedCount,
+    discardedCheckIds,
   };
+}
+
+/**
+ * Build a targeted System 2 Strong Reasoning Verifier prompt receiving ONLY System-1-flagged checks,
+ * their calibrated probabilities, Layer-0 numeric facts, and the primary read-only snapshot.
+ */
+export function buildSystem2VerifierPrompt(input: {
+  snapshot: RadarSnapshotRecord;
+  flaggedChecks: readonly DecisionCheckEvaluation[];
+  rules: readonly RadarRuleDefinitionRecord[];
+  layer0Facts: Layer0NumericFacts;
+  urgencyScore: number | null;
+  secret?: string | null;
+}): string {
+  const scrub = (text: string | null | undefined, max: number) => {
+    const cleaned = redactObserverSecret((text ?? "").trim(), input.secret);
+    if (cleaned.length <= max) return cleaned;
+    return `${cleaned.slice(0, max)}\n...[truncated ${cleaned.length - max} chars]`;
+  };
+
+  const flaggedSection = input.flaggedChecks
+    .map((chk) => {
+      const extra =
+        chk.kind === "choice" && chk.selectedOption
+          ? ` selected=${chk.selectedOption}`
+          : chk.kind === "score" && chk.score !== null
+            ? ` score=${chk.score}`
+            : "";
+      return `- ${chk.checkId} (${chk.kind}) p=${chk.probability.toFixed(3)}${extra}`;
+    })
+    .join("\n");
+
+  const checklist = input.rules
+    .map(
+      (rule) =>
+        `- ${rule.id} [#${rule.number} ${rule.suite}:${rule.gate}${rule.tags ? ` | ${rule.tags}` : ""}]: ${rule.description}`,
+    )
+    .join("\n");
+
+  const invariants = RADAR_INVARIANTS.map((inv, idx) => `${idx + 1}. ${inv.id}: ${inv.description}`).join(
+    "\n",
+  );
+
+  const factsSummary = [
+    `consecutiveFailures=${input.layer0Facts.consecutiveFailures}`,
+    `sameFailureStreak=${input.layer0Facts.sameFailureStreak}`,
+    `modifiedFilesCount=${input.layer0Facts.modifiedFilesCount}`,
+    `silenceMinutes=${input.layer0Facts.silenceMinutes}`,
+    `hasActiveProcessLogs=${input.layer0Facts.hasActiveProcessLogs}`,
+    `compactions=${input.layer0Facts.compactions}`,
+    `effortBelowFloor=${input.layer0Facts.effortBelowFloor}`,
+    `hasBriefAnchor=${input.layer0Facts.hasBriefAnchor}`,
+    `diffFilesChanged=${input.layer0Facts.diffStats.filesChanged}`,
+    `diffAddedLines=${input.layer0Facts.diffStats.addedLines}`,
+    `diffDeletedLines=${input.layer0Facts.diffStats.deletedLines}`,
+    `addedSkipTokens=${input.layer0Facts.addedSkipTokens}`,
+    ...(input.urgencyScore !== null ? [`system1UrgencyScore=${input.urgencyScore}`] : []),
+  ].join(" | ");
+
+  const sections = [
+    "You are the Alliance Work System 2 Strong Reasoning False-Positive Verifier (read-only, 1-shot). Return ONLY valid JSON matching the schema below. Never output prose outside JSON.",
+    "",
+    "## Role & False-Positive Filtering Mandate",
+    "System 1 (a calibrated Decision Model) flagged ONLY the checks listed below. Inspect the primary evidence and actively filter false positives:",
+    "- Dismiss false positives as `PASS` (e.g., a legitimate long-running build/benchmark with advancing logs, an intentional test fixture, or a brief-required contract).",
+    "- Confirm `WARN` or `FAIL` ONLY when you cite concrete primary evidence (`path:line`, commit SHA, unified diff hunk, or exact command/log/activity excerpt).",
+    "- Any `WARN` or `FAIL` lacking concrete primary evidence is automatically discarded in code (`evidence_bound_verdict`) — never guess or emit unbacked warnings.",
+    "- Never inject prompts or steer Lead, Peer, or Lens directly; recommendations are passive signals for Director/Human only.",
+    "",
+    "## Operating Invariants (MANDATORY)",
+    invariants,
+    "",
+    `## System 1 Flagged Checks (${input.flaggedChecks.length})`,
+    flaggedSection || "(none)",
+    "",
+    `## Checks to Verify (${input.rules.length})`,
+    checklist,
+    "",
+    "## Output JSON Schema",
+    '{"summary":"concise 1-2 sentence verified summary (empty string if all dismissed as PASS)","verdicts":[{"checkId":"<id from Checks to Verify>","status":"PASS|WARN|FAIL|UNVERIFIED_RISK","urgency":0,"evidence":"<primary path:line, commit SHA, or command/log excerpt; required for FAIL>","recommendation":"<concise action for Director/Supervisor>","verificationStep":"<smallest verification step when UNVERIFIED_RISK>"}]}',
+    "",
+    "## Layer-0 Precomputed Facts",
+    factsSummary,
+    "",
+    "## Read-Only Primary Snapshot",
+    `gate: ${input.snapshot.gate}`,
+    `roomId: ${input.snapshot.roomId}`,
+    `agentId: ${input.snapshot.agentId}`,
+    `role: ${input.snapshot.role}`,
+    `turnId: ${input.snapshot.turnId ?? "none"}`,
+    `headSha: ${input.snapshot.headSha ?? "none"}`,
+    "",
+    "### Brief / Assignment",
+    scrub(input.snapshot.brief, MAX_BRIEF_CHARS) || "(empty)",
+  ];
+
+  if (input.snapshot.handbackReason) {
+    sections.push("", "### Handback Reason", scrub(input.snapshot.handbackReason, MAX_HANDBACK_CHARS));
+  }
+
+  sections.push(
+    "",
+    "### Recent Timeline Digest",
+    scrub(input.snapshot.recentTimeline, MAX_TIMELINE_CHARS) || "(empty)",
+  );
+
+  if (input.snapshot.gitDiff) {
+    sections.push(
+      "",
+      "### Git Diff / Source Chunk (Read-Only)",
+      scrub(input.snapshot.gitDiff, MAX_DIFF_CHARS),
+    );
+  }
+
+  return sections.join("\n");
+}
+
+/**
+ * Execute System 2 Strong Reasoning Verifier ONLY on System-1-flagged checks.
+ * Enforces strong-tier model selection (Opus / Neon, never weak/fast models) and `evidence_bound_verdict`.
+ */
+export async function runSystem2Verifier(input: {
+  home: string;
+  root: string;
+  manifest?: RadarJudgeManifest | null;
+  snapshot: RadarSnapshotRecord;
+  allRules: readonly RadarRuleDefinitionRecord[];
+  flaggedChecks: readonly DecisionCheckEvaluation[];
+  warnChecks?: readonly DecisionCheckEvaluation[];
+  urgencyScore: number | null;
+  layer0Facts: Layer0NumericFacts;
+  system2Config: ObserverSystem2ConfigRecord;
+  runner?: System2VerifierRunner | null;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  secret?: string | null;
+}): Promise<System2VerifierOutcome> {
+  const flaggedIds = new Set(input.flaggedChecks.map((c) => c.checkId));
+  // If only `intervene_urgency` triggered escalation, include warn checks so System 2 can verify concrete issues too.
+  if (flaggedIds.size === 1 && flaggedIds.has("intervene_urgency")) {
+    for (const warn of input.warnChecks ?? []) {
+      flaggedIds.add(warn.checkId);
+    }
+  }
+  const targetRules = input.allRules.filter((rule) => flaggedIds.has(rule.id));
+  if (targetRules.length === 0) {
+    return {
+      invoked: false,
+      mode: "system1-system2",
+      model: null,
+      effort: null,
+      summary: "",
+      verdicts: [],
+      discardedCount: 0,
+      confirmedFails: 0,
+      dismissedFalsePositives: [],
+      error: null,
+    };
+  }
+
+  const prompt = buildSystem2VerifierPrompt({
+    snapshot: input.snapshot,
+    flaggedChecks: input.flaggedChecks,
+    rules: targetRules,
+    layer0Facts: input.layer0Facts,
+    urgencyScore: input.urgencyScore,
+    secret: input.secret,
+  });
+
+  const route = await resolveSystem2VerifierRoute(
+    input.home,
+    input.root,
+    input.manifest,
+    input.system2Config,
+  ).catch(() => null);
+
+  const finalize = (rawText: string, model: string, effort: string | null): System2VerifierOutcome => {
+    const parsed = parseRadarJudgeOutput(rawText, targetRules, {
+      source: "system2",
+      secret: input.secret,
+    });
+    const verdictById = new Map(parsed.verdicts.map((v) => [v.checkId, v]));
+    const discardedSet = new Set(parsed.discardedCheckIds);
+    const dismissedFalsePositives: string[] = [];
+    for (const chk of input.flaggedChecks) {
+      const normalizedId = normalizeRadarRuleId(chk.checkId);
+      if (discardedSet.has(normalizedId)) continue;
+      const v = verdictById.get(normalizedId);
+      if (!v || v.status === "PASS") {
+        dismissedFalsePositives.push(normalizedId);
+      }
+    }
+    const confirmedFails = parsed.verdicts.filter((v) => v.status === "FAIL").length;
+    return {
+      invoked: true,
+      mode: "system1-system2",
+      model,
+      effort,
+      summary: parsed.summary,
+      verdicts: parsed.verdicts,
+      discardedCount: parsed.discardedCount,
+      confirmedFails,
+      dismissedFalsePositives,
+      error: null,
+    };
+  };
+
+  if (input.runner) {
+    try {
+      const response = await input.runner({
+        prompt,
+        snapshot: input.snapshot,
+        flaggedChecks: input.flaggedChecks,
+        rules: targetRules,
+        route,
+        system2Config: input.system2Config,
+        signal: input.signal,
+      });
+      const modelName =
+        response.model ?? (route ? `${route.harness}/${route.model}` : "system2-strong-verifier");
+      const effortName = response.effort ?? route?.effort ?? input.system2Config.effort;
+      return finalize(response.rawText, modelName, effortName);
+    } catch (error) {
+      return {
+        invoked: true,
+        mode: "degraded",
+        model: route ? `${route.harness}/${route.model}` : null,
+        effort: route?.effort ?? input.system2Config.effort,
+        summary: "",
+        verdicts: [],
+        discardedCount: 0,
+        confirmedFails: 0,
+        dismissedFalsePositives: [],
+        error: redactObserverSecret(error instanceof Error ? error.message : String(error), input.secret),
+      };
+    }
+  }
+
+  if (process.env.ALLIANCE_RADAR_JUDGE === "off") {
+    return {
+      invoked: false,
+      mode: "degraded",
+      model: null,
+      effort: null,
+      summary: "",
+      verdicts: [],
+      discardedCount: 0,
+      confirmedFails: 0,
+      dismissedFalsePositives: [],
+      error: "System 2 verifier disabled via ALLIANCE_RADAR_JUDGE=off.",
+    };
+  }
+
+  if (!route) {
+    return {
+      invoked: false,
+      mode: "degraded",
+      model: null,
+      effort: input.system2Config.effort,
+      summary: "",
+      verdicts: [],
+      discardedCount: 0,
+      confirmedFails: 0,
+      dismissedFalsePositives: [],
+      error:
+        "No verified strong-tier System 2 profile (Opus/Neon/strong tier) is available; refused downgrade to weak models.",
+    };
+  }
+
+  try {
+    const response = await invokeHeadlessCliJudge({
+      home: input.home,
+      route,
+      prompt,
+      timeoutMs: input.timeoutMs ?? 60_000,
+      signal: input.signal,
+    });
+    return finalize(response.rawText, response.model, route.effort ?? input.system2Config.effort);
+  } catch (error) {
+    return {
+      invoked: true,
+      mode: "degraded",
+      model: `${route.harness}/${route.model}`,
+      effort: route.effort ?? input.system2Config.effort,
+      summary: "",
+      verdicts: [],
+      discardedCount: 0,
+      confirmedFails: 0,
+      dismissedFalsePositives: [],
+      error: redactObserverSecret(error instanceof Error ? error.message : String(error), input.secret),
+    };
+  }
 }
 
 /**
@@ -438,7 +975,7 @@ export async function runRadarJudge(input: {
   signal?: AbortSignal;
 }): Promise<RadarJudgeOutcome> {
   if (input.rules.length === 0) {
-    return { mode: "layer1-only", model: null, summary: "", verdicts: [], error: null };
+    return { mode: "layer1-only", model: null, summary: "", verdicts: [], discardedCount: 0, error: null };
   }
 
   const prompt = buildRadarJudgePrompt(input.snapshot, input.rules);
@@ -459,6 +996,7 @@ export async function runRadarJudge(input: {
         model: response.model ?? (route ? `${route.harness}/${route.model}` : "custom-judge"),
         summary: parsed.summary,
         verdicts: parsed.verdicts,
+        discardedCount: parsed.discardedCount,
         error: null,
       };
     } catch (error) {
@@ -467,18 +1005,19 @@ export async function runRadarJudge(input: {
         model: null,
         summary: "",
         verdicts: [],
+        discardedCount: 0,
         error: redact(error instanceof Error ? error.message : String(error)),
       };
     }
   }
 
   if (process.env.ALLIANCE_RADAR_JUDGE === "off") {
-    return { mode: "layer1-only", model: null, summary: "", verdicts: [], error: null };
+    return { mode: "layer1-only", model: null, summary: "", verdicts: [], discardedCount: 0, error: null };
   }
 
   const route = await resolveRadarJudgeRoute(input.home, input.root, input.manifest).catch(() => null);
   if (!route) {
-    return { mode: "layer1-only", model: null, summary: "", verdicts: [], error: null };
+    return { mode: "layer1-only", model: null, summary: "", verdicts: [], discardedCount: 0, error: null };
   }
 
   try {
@@ -495,6 +1034,7 @@ export async function runRadarJudge(input: {
       model: response.model,
       summary: parsed.summary,
       verdicts: parsed.verdicts,
+      discardedCount: parsed.discardedCount,
       error: null,
     };
   } catch (error) {
@@ -503,6 +1043,7 @@ export async function runRadarJudge(input: {
       model: `${route.harness}/${route.model}`,
       summary: "",
       verdicts: [],
+      discardedCount: 0,
       error: redact(error instanceof Error ? error.message : String(error)),
     };
   }

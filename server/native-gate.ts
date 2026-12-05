@@ -19,15 +19,18 @@ const ALLIANCE_HARNESS: Record<string, string> = {
 export const SUPERVISOR_CREATES_NOTHING =
   "The Supervisor never creates agents; ask the Director or Lead (it is read-only and reports to the Director without steering workers).";
 
-/** The provider of the agent a new session is created for, null for a session with no parent (the Human's own). */
+/** The provider (and cwd when available) of the agent a new session is created for, null for a session with no parent (the Human's own). */
 export async function parentProvider(
   labels: Readonly<Record<string, string>>,
   paseo: PaseoApi,
-): Promise<{ id: string; provider: string | undefined } | { id: string; error: string } | null> {
+): Promise<
+  { id: string; provider: string | undefined; cwd?: string } | { id: string; error: string } | null
+> {
   const id = labels[PARENT_LABEL]?.trim();
   if (!id) return null;
   try {
-    return { id, provider: (await paseo.agents.ref(id).refresh())?.agent.provider };
+    const agent = (await paseo.agents.ref(id).refresh())?.agent;
+    return { id, provider: agent?.provider, cwd: agent?.cwd };
   } catch (error) {
     return { id, error: error instanceof Error ? error.message : String(error) };
   }

@@ -102,7 +102,7 @@ test("user docs and verification map do not instruct invoking removed v0.3 CLI c
   assert.deepEqual(violations, []);
 });
 
-test("user docs and verification map document Director/Lead hierarchy, reports path, legacy hq compat, and Radar Soft Accept Gate", async () => {
+test("user docs and verification map document Director/Lead hierarchy, reports path, legacy hq compat, and Radar Conditional Hard Gate", async () => {
   const [readme, ops, quick, features] = await Promise.all([
     readFile(join(projectRoot, "README.md"), "utf8"),
     readFile(join(projectRoot, "docs", "operations.md"), "utf8"),
@@ -119,8 +119,13 @@ test("user docs and verification map document Director/Lead hierarchy, reports p
     assert.match(content, /\bhq\b/i, `${name} must retain legacy hq compatibility note`);
     assert.match(content, /radar\/events\.jsonl/, `${name} must document Radar JSONL ledger path`);
     assert.match(content, /reports\//, `${name} must document dedicated reports directory`);
-    assert.match(content, /Soft Accept Gate|radarWarnings/, `${name} must document Radar Soft Accept Gate`);
+    assert.match(
+      content,
+      /Conditional Hard Gate|radarWarnings/,
+      `${name} must document Radar Conditional Hard Gate`,
+    );
+    assert.match(content, /--override-radar/, `${name} must document --override-radar`);
   }
-  assert.match(ops, /^### Plugin Radar engine and Soft Accept Gate$/m);
+  assert.match(ops, /^### Plugin Radar engine and Conditional Hard Gate$/m);
   assert.match(ops, /^### Human Communication Contract and report directory$/m);
 });

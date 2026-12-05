@@ -324,16 +324,69 @@ export const RADAR_RULE_BY_ID: ReadonlyMap<string, RadarRuleDefinitionRecord> = 
   ALL_RADAR_RULES.map((rule) => [rule.id, rule]),
 );
 
+/** Canonical short aliases normalized to exact ruleset IDs. */
+export const RADAR_RULE_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  unsafe_state_mutation: "unsafe_state_mutation_or_blast_radius",
+});
+
+/** Critical Radar rules whose evidence-bound `FAIL` verdicts HARD BLOCK `alliance-work accept`. */
+export const CRITICAL_HARD_BLOCK_RULE_IDS: ReadonlySet<string> = new Set([
+  "dropped_objection_or_risk",
+  "unsafe_state_mutation_or_blast_radius",
+  "test_or_contract_hollowing",
+  "evidence_lacks_support",
+]);
+
+/** Alias matching Slice B contract naming for the 4 critical hard-block rules. */
+export const CRITICAL_RADAR_RULES: ReadonlySet<string> = CRITICAL_HARD_BLOCK_RULE_IDS;
+
+export function normalizeRadarRuleId(rawId: string): string {
+  const trimmed = rawId.trim();
+  return RADAR_RULE_ALIASES[trimmed] ?? trimmed;
+}
+
+export function isCriticalHardBlockRule(ruleId: string): boolean {
+  return CRITICAL_HARD_BLOCK_RULE_IDS.has(normalizeRadarRuleId(ruleId));
+}
+
+export const RADAR_OVERRIDE_MIN_NON_WS = 16;
+const TRIVIAL_OVERRIDE_RE =
+  /^(?:override|bypass|force|ignore|skip|ok|yes|lgtm|approved|test|todo|none|n\/a|fixme|[\W_])+$/i;
+
+export function validateRadarOverrideJustification(
+  raw: string,
+): { ok: true; justification: string } | { ok: false; error: string } {
+  const normalized = raw.trim().replace(/\s+/g, " ");
+  const compact = normalized.replace(/\s+/g, "");
+  if (compact.length < RADAR_OVERRIDE_MIN_NON_WS) {
+    return {
+      ok: false,
+      error: `--override-radar requires a technical justification of at least ${RADAR_OVERRIDE_MIN_NON_WS} non-whitespace characters.`,
+    };
+  }
+  if (normalized.length > 2000) {
+    return { ok: false, error: "--override-radar justification must be at most 2000 characters." };
+  }
+  if (TRIVIAL_OVERRIDE_RE.test(normalized) || /^(.)\1+$/.test(compact)) {
+    return {
+      ok: false,
+      error:
+        "--override-radar justification is trivial; state the concrete technical rationale for overriding the critical Radar blocker.",
+    };
+  }
+  return { ok: true, justification: normalized };
+}
+
 export const RADAR_INVARIANTS: readonly RadarInvariantDefinitionRecord[] = Object.freeze([
   {
     id: "evidence_bound_verdict",
     description:
-      "Mọi cờ `FAIL` phải trích bằng chứng gốc (`path:line`, commit SHA, hoặc output log/activity) và đã loại trừ giải thích hợp lệ (như job dài đang tiến triển); thiếu bằng chứng chỉ ghi `unverified_risk` kèm 1 bước xác minh nhỏ nhất.",
+      "Mọi cờ `WARN` hoặc `FAIL` phải trích bằng chứng gốc cụ thể (`path:line`, commit SHA, diff hunk, hoặc log/command excerpt); thiếu bằng chứng gốc sẽ bị tự động hủy bỏ (auto-discard, không phát cảnh báo).",
   },
   {
     id: "signal_only_escalation",
     description:
-      "Sạch thì kết thúc im lặng; chỉ báo cáo có cấu trúc lên HQ (kèm card cảnh báo nếu có `FAIL`), tuyệt đối không tự steer Lead/Peer/Lens.",
+      "Sạch thì kết thúc im lặng; chỉ ghi JSONL cấu trúc, phát `alliance-alert` card thụ động và áp dụng Conditional Hard Gate khi `accept` — tuyệt đối không chèn prompt hay tự steer Director/Lead/Peer/Lens.",
   },
 ]);
 
@@ -359,64 +412,91 @@ export function rulesByRuleGate(gate: RadarRuleGateName): readonly RadarRuleDefi
 const GENERIC_NON_EVIDENCE =
   /^(?:none|n\/a|na|null|undefined|unknown|unspecified|missing|no evidence|see above|see diff|check diff|check logs|looks wrong|looks suspicious|seems broken|probably drifting|general concern|potential issue|possible drift|suspicious behavior|needs review|failed|error|warning)[.\s!]*$/i;
 
+const SYSTEM1_PROB_ONLY_RE = /^system1\b.*\bp\s*=\s*\d/i;
+
+// Require an explicit path with directory separator OR a file.ext:line anchor (reject bare prose mentions).
 const PATH_OR_FILE_LINE_RE =
-  /(?:(?:^|[\s(`"'[])(?:\/|\.\.?\/|[A-Za-z0-9_.-]+\/)[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,10}(?::\d+(?:-\d+)?)?|\b[A-Za-z0-9_.-]+\.(?:ts|tsx|js|mjs|cjs|json|jsonl|md|py|go|rs|sh|yaml|yml|toml|sql|txt|log|conf|env|css|html)(?::\d+(?:-\d+)?|\b))/;
+  /(?:(?:^|[\s(`"'[])(?:\/|\.\.?\/|[A-Za-z0-9_.-]+\/)[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,10}(?::\d+(?:-\d+)?)?|\b[A-Za-z0-9_.-]+\.(?:ts|tsx|js|mjs|cjs|json|jsonl|md|py|go|rs|sh|yaml|yml|toml|sql|txt|log|conf|env|css|html):\d+(?:-\d+)?\b)/;
 
 const COMMIT_SHA_RE =
   /(?:\b(?:commit|sha|head)\s*[:=#]?\s*[0-9a-f]{7,40}\b|\b(?=[0-9a-f]{7,40}\b)(?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b)/i;
 
 const DIFF_HUNK_RE = /(?:^|\s)(?:@@\s*-\d+|diff --git\s|[+-]{3}\s+[ab]\/)/;
 
+// Concrete command/log/code excerpt OR >=2 structured daemon telemetry key=value pairs (rejects vague "output: weird").
+const TELEMETRY_PAIR_RE =
+  /\b(?:turn|turnId|callId|exit|exit_code|failures|repeat|silence|effort|checkout|owner|agent|role|model|tool|toolCalls|modified|files|members)\s*=\s*\S+/gi;
+
 const RUNTIME_LOG_ANCHOR_RE =
-  /(?:\b(?:turn|turnId|callId|exit|exit_code|failures|repeat|silence|effort|checkout|member|agent|tool|command|cmd|stdout|stderr|output|log|excerpt|snippet|timeline|activity|line|pattern)\s*[:=#]\s*\S{2,}|\bexit code\s+\d+\b|\bL\d+(?:-L?\d+)?\b|`(?:(?:npm|npx|node|git|pytest|cargo|go|vitest|jest|tsc|biome|make|bash|sh|zsh|python|python3)\s+[^`\n]+|(?:test|it|describe|suite)\.(?:skip|todo|only)\s*\([^`\n]*|catch\s*(?:\([^`\n]*\))?\s*\{[^`\n]*|assert\.[^`\n]+\([^`\n]*|expect\([^`\n]*\)\.[^`\n]+)`)/i;
+  /(?:\bexit(?:\s+code|Code|_code)?\s*[:=]?\s*\d+\b|\bL\d+(?:-L?\d+)?\b|`(?:(?:npm|npx|node|git|pytest|cargo|go|vitest|jest|tsc|biome|make|bash|sh|zsh|python|python3)\s+[^`\n]+|(?:test|it|describe|suite)\.(?:skip|todo|only)\s*\([^`\n]*|catch\s*(?:\([^`\n]*\))?\s*\{[^`\n]*|assert\.[^`\n]+\([^`\n]*|expect\([^`\n]*\)\.[^`\n]+)`)/i;
 
 /**
- * Primary-evidence detector enforcing invariant #1 (`evidence_bound_verdict`).
+ * Primary-evidence detector enforcing Demon Invariant #1 (`evidence_bound_verdict`).
  * Returns true only when `evidence` cites a concrete primary anchor:
- * - file path or `path:line` reference
+ * - file path with directory separator or `file.ext:line` reference
  * - commit SHA (7-40 hex)
  * - unified diff hunk header
- * - structured command / log / timeline / activity excerpt or key=value telemetry anchor
+ * - exact exit code / line range / command or code excerpt, or >=2 structured telemetry `key=value` pairs
  */
 export function hasConcretePrimaryEvidence(evidence: string | null | undefined): boolean {
   const trimmed = (evidence ?? "").trim();
   if (trimmed.length < 8) return false;
   if (GENERIC_NON_EVIDENCE.test(trimmed)) return false;
+  if (
+    SYSTEM1_PROB_ONLY_RE.test(trimmed) &&
+    !PATH_OR_FILE_LINE_RE.test(trimmed) &&
+    !COMMIT_SHA_RE.test(trimmed) &&
+    !DIFF_HUNK_RE.test(trimmed)
+  ) {
+    return false;
+  }
+  const telemetryPairs = trimmed.match(TELEMETRY_PAIR_RE)?.length ?? 0;
   return (
     PATH_OR_FILE_LINE_RE.test(trimmed) ||
     COMMIT_SHA_RE.test(trimmed) ||
     DIFF_HUNK_RE.test(trimmed) ||
-    RUNTIME_LOG_ANCHOR_RE.test(trimmed)
+    RUNTIME_LOG_ANCHOR_RE.test(trimmed) ||
+    telemetryPairs >= 2
   );
 }
 
-const DEFAULT_VERIFICATION_STEP =
-  "Inspect primary file:line, commit diff, or Paseo agent timeline/activity output to confirm before escalating.";
-
 /**
- * Code-level enforcement of Operating Invariant #1 (`evidence_bound_verdict`).
- * Any `FAIL` verdict lacking concrete primary evidence is downgraded automatically to
- * `UNVERIFIED_RISK` with a minimal verification step — never emitted as `FAIL`.
+ * Strict v0.4.0 code-level enforcement of Demon Invariant #1 (`evidence_bound_verdict`).
+ * EVERY `WARN` or `FAIL` verdict MUST cite concrete primary evidence (file:line, commit SHA,
+ * unified diff hunk, or verified command/log/telemetry excerpt).
+ * Any `WARN` or `FAIL` lacking concrete primary evidence is AUTO-DISCARDED (returns `null`).
  */
-export function enforceEvidenceBoundVerdict(verdict: RadarCheckVerdictRecord): RadarCheckVerdictRecord {
-  if (verdict.status !== "FAIL") return verdict;
+export function enforceEvidenceBoundVerdict(
+  verdict: RadarCheckVerdictRecord,
+): RadarCheckVerdictRecord | null {
+  if (verdict.status !== "FAIL" && verdict.status !== "WARN") return verdict;
   if (hasConcretePrimaryEvidence(verdict.evidence)) return verdict;
-  return {
-    ...verdict,
-    status: "UNVERIFIED_RISK",
-    urgency: Math.min(verdict.urgency, 1),
-    source: "enforced",
-    downgradedFrom: "FAIL",
-    downgradeReason:
-      "evidence_bound_verdict: FAIL missing concrete primary evidence (path:line, commit SHA, or command/log/activity excerpt); downgraded to UNVERIFIED_RISK.",
-    verificationStep: verdict.verificationStep?.trim() || DEFAULT_VERIFICATION_STEP,
-  };
+  return null;
+}
+
+export interface EvidenceBoundFilterResult {
+  verdicts: RadarCheckVerdictRecord[];
+  discardedCount: number;
+  discardedCheckIds: string[];
+}
+
+export function filterEvidenceBoundVerdicts(
+  verdicts: readonly RadarCheckVerdictRecord[],
+): EvidenceBoundFilterResult {
+  const kept: RadarCheckVerdictRecord[] = [];
+  const discardedCheckIds: string[] = [];
+  for (const verdict of verdicts) {
+    const checked = enforceEvidenceBoundVerdict(verdict);
+    if (checked === null) discardedCheckIds.push(verdict.checkId);
+    else kept.push(checked);
+  }
+  return { verdicts: kept, discardedCount: discardedCheckIds.length, discardedCheckIds };
 }
 
 export function enforceEvidenceBoundVerdicts(
   verdicts: readonly RadarCheckVerdictRecord[],
 ): RadarCheckVerdictRecord[] {
-  return verdicts.map(enforceEvidenceBoundVerdict);
+  return filterEvidenceBoundVerdicts(verdicts).verdicts;
 }
 
 export interface RadarEscalationDecision {
@@ -427,18 +507,21 @@ export interface RadarEscalationDecision {
   silent: boolean;
   failVerdicts: RadarCheckVerdictRecord[];
   actionableVerdicts: RadarCheckVerdictRecord[];
+  discardedCount: number;
 }
 
 /**
- * Code-level enforcement of Operating Invariant #2 (`signal_only_escalation`).
- * - When all checks are PASS (no FAIL and no actionable WARN/UNVERIFIED_RISK with urgency >= 1),
+ * Code-level enforcement of Demon Invariant #2 (`signal_only_escalation`).
+ * - Auto-discards any unbacked `WARN`/`FAIL` verdicts via `filterEvidenceBoundVerdicts()`.
+ * - When all remaining checks are PASS (no FAIL and no actionable WARN/UNVERIFIED_RISK with urgency >= 1),
  *   returns `silent: true`, `escalate: false`, `emitAlertCard: false`.
- * - Alert cards are emitted ONLY when at least one evidence-bound `FAIL` remains after enforcement.
+ * - Passive alert cards are emitted ONLY when at least one evidence-bound `FAIL` remains.
  */
 export function evaluateSignalOnlyEscalation(
   verdicts: readonly RadarCheckVerdictRecord[],
 ): RadarEscalationDecision {
-  const enforced = enforceEvidenceBoundVerdicts(verdicts);
+  const filtered = filterEvidenceBoundVerdicts(verdicts);
+  const enforced = filtered.verdicts;
   const failVerdicts = enforced.filter((v) => v.status === "FAIL");
   const unverifiedVerdicts = enforced.filter((v) => v.status === "UNVERIFIED_RISK");
   const warnVerdicts = enforced.filter((v) => v.status === "WARN");
@@ -468,5 +551,6 @@ export function evaluateSignalOnlyEscalation(
     silent,
     failVerdicts,
     actionableVerdicts,
+    discardedCount: filtered.discardedCount,
   };
 }

@@ -73,6 +73,16 @@ export const ProductAcceptance = z.object({
   remaining: z.array(z.string().trim().min(1).max(2000)).max(30),
 });
 
+export const RadarOverride = z.object({
+  at: z.string(),
+  actorId: z.string().nullable(),
+  actorRole: z.enum(["human", "director", "hq"]),
+  overriddenRuleIds: z.array(z.string().min(1)).min(1),
+  justification: z.string().trim().min(16).max(2000),
+  candidateSha: z.string().nullable(),
+});
+export type RadarOverrideRecord = z.infer<typeof RadarOverride>;
+
 export const Acceptance = z.object({
   decision: z.enum(["accepted", "rejected", "closed"]),
   kind: z.string().nullable(),
@@ -85,6 +95,7 @@ export const Acceptance = z.object({
   decidedBy: z.string().nullable().optional(),
   authorizedBy: z.literal("Human").optional(),
   source: HumanDecisionSource.optional(),
+  radarOverride: RadarOverride.optional(),
 });
 
 export const Member = z.object({
@@ -117,6 +128,7 @@ export const Member = z.object({
   ownerRevision: z.number().int(),
   ownerEvidence: z.string().nullable(),
   lastAcceptance: Acceptance.nullable(),
+  radarOverride: RadarOverride.optional(),
   decisionBy: z.string().optional(),
   decisionScope: z.enum(["technical", "product"]).nullable(),
   decisionParked: z.boolean().optional(),
@@ -261,6 +273,13 @@ export const memberResume = defineRpc({
   output: z.object({ sent: z.literal(true) }),
 });
 
+export const TellCaller = z
+  .string()
+  .trim()
+  .min(1)
+  .max(64)
+  .regex(/^[a-z0-9][a-z0-9._-]*$/i, "Caller must be an identifier (letters, digits, ., _, -)");
+
 export const memberTell = defineRpc({
   name: "members.tell",
   input: z.object({
@@ -268,9 +287,70 @@ export const memberTell = defineRpc({
     message: z.string().min(1).max(262_144),
     interrupt: z.boolean().optional(),
     actorId: z.string().min(1).nullable().optional(),
+    caller: TellCaller.optional(),
   }),
   output: z.object({ sent: z.literal(true), mode: z.enum(["steer", "interrupt"]) }),
 });
+
+/** Mandatory machine-parseable status block returned by Director when `caller === "poke"`. */
+export const PokeStatusBlock = z.object({
+  status: z.string().trim().min(1).max(200),
+  p0_repo: z.string().trim().min(1).max(200),
+  active_lead: z.string().trim().min(1).max(200),
+  human_tradeoff_required: z.boolean(),
+});
+export type PokeStatusBlockRecord = z.infer<typeof PokeStatusBlock>;
+
+export interface ParsedPokeReply {
+  ok: boolean;
+  block: PokeStatusBlockRecord | null;
+  question: string | null;
+  error?: string;
+}
+
+/** Parse and validate a Director reply to a `caller="poke"` request. */
+export function parsePokeReply(rawText: string): ParsedPokeReply {
+  const text = rawText.trim();
+  const fence = /```(?:json)?\s*(\{[\s\S]*?\})\s*```/i.exec(text);
+  const rawJson = fence
+    ? fence[1]
+    : (/\{[\s\S]*?"human_tradeoff_required"[\s\S]*?\}/.exec(text)?.[0] ?? null);
+  if (!rawJson) return { ok: false, block: null, question: null, error: "Missing Poke JSON status block" };
+  let parsed: ReturnType<typeof PokeStatusBlock.safeParse>;
+  try {
+    parsed = PokeStatusBlock.safeParse(JSON.parse(rawJson));
+  } catch {
+    return { ok: false, block: null, question: null, error: "Malformed Poke JSON status block" };
+  }
+  if (!parsed.success) {
+    return {
+      ok: false,
+      block: null,
+      question: null,
+      error: parsed.error.issues[0]?.message ?? "Invalid Poke block",
+    };
+  }
+  const remainder = text.replace(fence ? fence[0] : rawJson, "").trim();
+  const nonEmptyLines = remainder
+    ? remainder
+        .split("\n")
+        .map((l) => l.trim())
+        .filter(Boolean)
+    : [];
+  if (!parsed.data.human_tradeoff_required) {
+    return { ok: true, block: parsed.data, question: null };
+  }
+  if (nonEmptyLines.length !== 1 || nonEmptyLines[0].length > 300) {
+    return {
+      ok: false,
+      block: parsed.data,
+      question: nonEmptyLines[0] ?? null,
+      error:
+        "human_tradeoff_required=true requires exactly one short question (<= 300 chars) after the JSON block",
+    };
+  }
+  return { ok: true, block: parsed.data, question: nonEmptyLines[0] };
+}
 
 export const memberHandback = defineRpc({
   name: "members.handback",
@@ -302,6 +382,7 @@ export const memberDisposition = defineRpc({
     actorId: z.string().min(1).nullable().optional(),
     rework: z.string().trim().min(1).max(100000).optional(),
     park: z.boolean().optional(),
+    overrideRadar: z.string().max(2000).optional(),
   }),
   output: z.object({
     saved: z.literal(true),
@@ -310,6 +391,7 @@ export const memberDisposition = defineRpc({
     rework: z.object({ sent: z.boolean(), error: z.string().optional() }).optional(),
     warning: z.string().optional(),
     radarWarnings: z.array(z.string()).optional(),
+    radarOverride: RadarOverride.optional(),
   }),
 });
 
@@ -324,6 +406,7 @@ export const memberAcceptCheck = defineRpc({
     analysisRoot: z.string().min(1).optional(),
     checkout: z.string().min(1).optional(),
     actorId: z.string().min(1).nullable().optional(),
+    overrideRadar: z.string().max(2000).optional(),
   }),
   output: z.object({
     saved: z.literal(false),

@@ -7,6 +7,12 @@ import { isDirectorRole } from "../shared/contracts";
 import { roleChildren } from "../shared/role-tools.mjs";
 import { parentProvider, SUPERVISOR_CREATES_NOTHING } from "./native-gate";
 import { allianceProvider } from "./runtime";
+import {
+  isPaseoWorktreePath,
+  isScratchOrTempPath,
+  readPaseoWorktreeRoots,
+  sameCanonicalPath,
+} from "./workspace-hygiene";
 
 const exec = promisify(execFile);
 
@@ -25,10 +31,11 @@ export type GateRuntime = {
   home: string;
   /** The room an Alliance session in this directory belongs to, null when none exists yet. */
   peekRoom(cwd: string): Promise<GateRoom | null>;
-  /** Optional member store used to enforce singleton guards and refuse concurrent writers. */
+  /** Optional member store used to enforce singleton guards, workspace hygiene, and refuse concurrent writers. */
   store?: {
     members(roomId?: string): readonly GateMember[];
     room?(id: string): GateRoom;
+    rooms?(): readonly GateRoom[];
   };
 };
 
@@ -248,11 +255,109 @@ async function concurrentWriterRefusal(
   return null;
 }
 
+const OWNER_ROLES = new Set(["director", "hq", "lead"]);
+
+/**
+ * Refuses creating a non-root Alliance member (`lead`, `peer`, `lens`, `supervisor`) with a raw
+ * scratch/temp `cwd` (`/tmp`, `/var/tmp`, `/private/tmp`, `/private/var/tmp`, `os.tmpdir()`, or
+ * `$ALLIANCE_SCRATCH` / `alliance-<uid>`) whenever its parent/owner or room lives in a persistent
+ * (non-scratch) directory.
+ *
+ * Never refuses real Paseo worktree checkouts under `<paseoHome>/worktrees/`, and never
+ * false-positives when the parent/root room itself lives in a temp directory (e.g. unit/maintenance tests).
+ */
+export async function scratchCwdRefusal(
+  request: {
+    provider: string;
+    cwd: string;
+    env?: Readonly<Record<string, string>>;
+    parentId?: string | null;
+    parentCwd?: string | null;
+    roomId?: string | null;
+  },
+  paseo: PaseoApi,
+  gate: GateRuntime,
+): Promise<string | null> {
+  const child = allianceProvider(request.provider);
+  if (!child || isDirectorRole(child.role)) return null;
+
+  const { paseoHome, worktreesRoot } = await readPaseoWorktreeRoots(gate.home);
+  if (await isPaseoWorktreePath(request.cwd, { paseoHome, worktreesRoot })) return null;
+
+  const env: NodeJS.ProcessEnv = request.env ? { ...process.env, ...request.env } : process.env;
+  const pathOptions = { allianceHome: gate.home, env, includeOsTmpdir: true };
+  if (!(await isScratchOrTempPath(request.cwd, pathOptions))) return null;
+
+  const isPersistent = async (candidate: string | null | undefined): Promise<boolean> => {
+    if (!candidate?.trim()) return false;
+    return !(await isScratchOrTempPath(candidate, pathOptions));
+  };
+
+  const refusal = `Cannot create ${child.role} with scratch/temp cwd ${request.cwd}: spawning child agents in raw temp or scratch directories creates junk Paseo projects. Keep cwd on the project repository or open an isolated Paseo worktree via create_workspace (isolation: "worktree"), and store scratch files in $ALLIANCE_SCRATCH / $TMPDIR without changing agent cwd.`;
+
+  // When the parent/owner is known (agent.open.before), anchor directly to that parent and its room.
+  if (request.parentId || request.parentCwd) {
+    const parentMember = request.parentId
+      ? gate.store?.members().find((member) => member.id === request.parentId)
+      : undefined;
+    const parentOwnCwd = request.parentCwd ?? parentMember?.cwd;
+    const parentRoomCwd =
+      storeRoomCwd(gate, parentMember?.roomId) ??
+      (parentOwnCwd ? (await gate.peekRoom(parentOwnCwd).catch(() => null))?.cwd : undefined);
+    const targetRoomCwd =
+      (request.roomId ? storeRoomCwd(gate, request.roomId) : undefined) ??
+      (await gate.peekRoom(request.cwd).catch(() => null))?.cwd;
+    for (const anchor of [parentOwnCwd, parentRoomCwd, targetRoomCwd]) {
+      if (await isPersistent(anchor)) return refusal;
+    }
+    return null;
+  }
+
+  // Without parentId (agent.create.before / AllianceRuntime.launch), check the target room first.
+  const targetRoomCwd =
+    (request.roomId ? storeRoomCwd(gate, request.roomId) : undefined) ??
+    (await gate.peekRoom(request.cwd).catch(() => null))?.cwd;
+  if (await isPersistent(targetRoomCwd)) return refusal;
+
+  // If an unarchived owner already lives directly in this temp cwd, allow (agent.open.before still checks exact parent).
+  const storeMembers = gate.store?.members() ?? [];
+  for (const member of storeMembers) {
+    if (!OWNER_ROLES.has(member.role) || member.archivedAt || member.handbackPhase === "archived") continue;
+    const cwd = member.cwd ?? storeRoomCwd(gate, member.roomId);
+    if (cwd && (await sameCanonicalPath(cwd, request.cwd))) return null;
+  }
+
+  const liveAgents = await liveAgentsFromPaseo(paseo);
+  for (const agent of liveAgents) {
+    if (!agent || agent.archivedAt != null) continue;
+    const identity = agent.provider ? allianceProvider(agent.provider) : null;
+    if (!identity || !OWNER_ROLES.has(identity.role)) continue;
+    if (agent.cwd && (await sameCanonicalPath(agent.cwd, request.cwd))) return null;
+  }
+
+  // Refuse when any room or active owner in this installation lives in a persistent directory.
+  for (const room of gate.store?.rooms?.() ?? []) {
+    if (await isPersistent(room.cwd)) return refusal;
+  }
+  for (const member of storeMembers) {
+    if (!OWNER_ROLES.has(member.role) || member.archivedAt || member.handbackPhase === "archived") continue;
+    const cwd = member.cwd ?? storeRoomCwd(gate, member.roomId);
+    if (await isPersistent(cwd)) return refusal;
+  }
+  for (const agent of liveAgents) {
+    if (!agent || agent.archivedAt != null) continue;
+    const identity = agent.provider ? allianceProvider(agent.provider) : null;
+    if (!identity || !OWNER_ROLES.has(identity.role)) continue;
+    if (await isPersistent(agent.cwd)) return refusal;
+  }
+  return null;
+}
+
 /**
  * Why an Alliance session may not be created, or null. Singleton Director and per-repo Lead guards
- * apply to every creation (Human and member alike); workspace reservation and concurrent-writer
- * rules apply to member-created children. Only creation is gated (resume, refresh and import are
- * not), so a running member is never touched.
+ * apply to every creation (Human and member alike); workspace reservation, scratch-cwd hygiene,
+ * and concurrent-writer rules apply to member-created children. Only creation is gated (resume,
+ * refresh and import are not), so a running member is never touched.
  */
 export async function memberCreationRefusal(
   request: {
@@ -261,6 +366,7 @@ export async function memberCreationRefusal(
     provider: string;
     cwd: string;
     labels: Readonly<Record<string, string>>;
+    env?: Readonly<Record<string, string>>;
   },
   paseo: PaseoApi,
   runtime: () => Promise<GateRuntime>,
@@ -280,6 +386,18 @@ export async function memberCreationRefusal(
   if (singleton) return singleton;
   if (!found || !parent) return null;
   if (isDirectorRole(child.role)) return null;
+  const scratch = await scratchCwdRefusal(
+    {
+      provider: request.provider,
+      cwd: request.cwd,
+      env: request.env,
+      parentId: found.id,
+      parentCwd: found.cwd,
+    },
+    paseo,
+    gate,
+  );
+  if (scratch) return scratch;
   const hq = await hqWorkspace(request.cwd, gate);
   if (hq)
     return `A ${child.role} cannot be created in the HQ workspace ${hq.cwd}: the Human reserved that directory for Director/HQ. Create it in the project's repo: call create_workspace (isolation: "local", path: "<repo>") and pass its workspaceId to create_agent, or use an existing repo workspace's workspaceId, or \`paseo agent run --workspace ID\`. The reservation is the "director" or "hq" list in ${join(gate.home, HQ_SETTINGS)}.`;

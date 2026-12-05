@@ -35,13 +35,17 @@ Chưa có room cho thư mục thì Alliance tự tạo khi mở profile; đã c�
 worktree khớp duy nhất một room của repository). Nếu nhiều room cùng repo gây mơ hồ, thêm đúng
 đường dẫn bằng **Alliance Work → Add project**.
 
-Màn hình **Alliance Work** ở sidebar Paseo gồm 2 tab gọn:
+Màn hình **Alliance Work** ở sidebar Paseo gồm 3 tab gọn:
 
 - **Rooms:** lọc `all`, `working`, `attention`, `idle`, tìm theo tên room/member, bật **Show archived**,
   **Refresh**, xem thanh tổng hợp (`Awaiting decision`, `Needs Human`, `Open obligations`), theo dõi
   live tool activity 0-token của từng member đang chạy, danh sách nghĩa vụ mở theo từng room, và bấm
   thẳng vào member để mở đúng session native.
 - **Accounts & Pools:** xem usage, pool và binding cho Claude/Codex trên host đang chọn.
+- **Observer:** cấu hình tầng **System 1** (`/v1/decisions` hoặc `jev-native`, lưu API key tách riêng
+  `0600` trong `credentials/observer.json`), tầng **System 2** mạnh (`observer-verify` — ưu tiên
+  Opus / Neon ở effort `high`+, chặn pin model yếu/nhanh), giới hạn quét `srcwalk` và kiểm thử
+  endpoint trực tiếp.
 
 Ngoài ra, badge **Alliance Attention** ở sidebar báo các project có `Needs Human`, Supervisor suy
 giảm hoặc member bị stall; timeline của HQ nhận thẻ cảnh báo `alliance-alert` **không tốn lượt LLM**
@@ -78,7 +82,9 @@ Chi tiết vai trò và cổng tạo agent xem ở [Roles, SLP prompts and creat
 - **Peer (Worktree, không rào file):** thực thi một kết quả độc lập. **Tuyệt đối không rào file**
   ("chỉ được sửa file X/Y" để né conflict): một Peer có thể dùng chung checkout với Lead, còn từ 2
   writer song song trở lên bắt buộc tách Git worktree bằng `create_workspace`
-  (`isolation: "worktree"`, không chạy `git worktree add` tay). Mỗi Peer được sửa đủ mọi tầng
+  (`isolation: "worktree"`, không chạy `git worktree add` tay). Không truyền `/tmp`, `/var/tmp` hay
+  `$ALLIANCE_SCRATCH` làm `cwd` khi tạo agent con (giữ `cwd` repo hoặc mở worktree qua
+  `create_workspace`; chỉ lưu file tạm vào `$ALLIANCE_SCRATCH`). Mỗi Peer được sửa đủ mọi tầng
   domain cần (core, CLI, docs, test liên tầng) thay vì viết shim đối phó; **Lead chịu trách nhiệm
   xử lý merge conflict lúc tích hợp**.
 - **Lens:** phản biện độc lập với ngữ cảnh sạch (mặc định chỉ đọc, không nạp `operating-contract`,
@@ -106,34 +112,47 @@ và 2 lệnh gọn (chi tiết trong
 [Telling, handback and zero-token monitoring](operations.md#telling-handback-and-zero-token-monitoring)):
 
 ```sh
-alliance-work tell <agent-id> (--file <path> | <message...>) [--interrupt]
+alliance-work tell <agent-id> (--file <path> | <message...>) [--caller NAME] [--interrupt]
 alliance-work handback [--agent ID] --phase active|review|blocked|waiting|archived --reason TEXT
 ```
 
 - **`tell`:** gửi thông điệp tới member đang sống. Mặc định dùng chế độ không ngắt ngang (`steer`);
   chỉ dùng `--interrupt` khi có rủi ro gây hại hoặc vòng lặp vô tận. Chặn bẫy stdin `-`, file rỗng,
-  member đã archive hoặc đang chờ permission.
+  member đã archive hoặc đang chờ permission. Thêm `--caller poke` cho Paseo MCP Gateway sẽ chỉ cho
+  phép gọi Director/HQ và bọc yêu cầu theo hợp đồng JSON ngắn gọn.
 - **`handback`:** sau khi lưu artifact và chạy `verify`, member ghi
   `alliance-work handback --phase review --reason TEXT` (hoặc `--phase blocked` nếu kẹt quyết định/quyền
   bên ngoài) rồi kết thúc lượt — không cần gửi thêm prompt bàn giao riêng.
-- **Radar Plugin nhúng trực tiếp 24/7 (PA1 Stateless 1-Shot Judge & Soft Accept Gate):**
+- **Radar Plugin nhúng trực tiếp 24/7 (PA1 Stateless 1-Shot Judge & Conditional Hard Gate):**
   - Chạy trực tiếp trong daemon plugin Paseo cho **100% room** mà không cần tự spawn Supervisor hay
-    dùng timer polling (chi tiết ở [Plugin Radar engine and Soft Accept Gate](operations.md#plugin-radar-engine-and-soft-accept-gate)).
+    dùng timer polling (chi tiết ở [Plugin Radar engine and Conditional Hard Gate](operations.md#plugin-radar-engine-and-conditional-hard-gate)).
   - **Tầng 1 (0 token):** cảm biến tất định gắn vào `NativeActivityMonitor` (`timeline.subscribe`) và
     **4 hook native**: (1) **`brief`** (`agent.turn.before` lượt 1 → 5 check `room-radar:brief`),
     (2) **`scan`** (bất thường `silent-hang`, `tool-loop`, `scope-drift` hoặc mốc `drift_check` → 9
     check `room-radar:scan`), (3) **`handback` + `diff`** (`handback --phase review` +
     `agent.turn.after` của worker lẫn Director/HQ → 6 check `room-radar:handback` + 11 check
-    `decision-radar:diff`), và (4) **Soft Accept Gate** (`accept --dry-run` / `accept` hiển thị
-    `radarWarnings` cảnh báo mềm, **không hard-block** `accept`).
+    `decision-radar:diff`), và (4) **Conditional Hard Gate** (`accept --dry-run` / `accept` **chặn
+    cứng** 4 lỗi nghiêm trọng `dropped_objection_or_risk`, `unsafe_state_mutation_or_blast_radius`,
+    `test_or_contract_hollowing`, `evidence_lacks_support` trừ khi **Director / HQ / Human** truyền
+    `--override-radar "<lý do kỹ thuật >=16 ký tự>"` được ghi audit kép vào SQLite và
+    `radar/events.jsonl`; các lỗi còn lại hiển thị `radarWarnings` mềm).
   - **Tầng 2 (1-shot judge JSON không trạng thái):** đánh giá đủ **20 check Room-Radar (15+5)** và
     **11 check Decision-Radar (8+3 `DIFF_CODE`)** theo tier `radar` trong `routing.json` (tự hạ về
     tầng 1 nếu offline).
-  - **2 bất biến khóa bằng code & sổ JSONL:** **`evidence_bound_verdict`** (mọi `FAIL` thiếu bằng
-    chứng gốc tự hạ xuống `UNVERIFIED_RISK`) và **`signal_only_escalation`** (`PASS` im lặng hoàn
-    toàn; `FAIL` gắn thẻ `alliance-alert` 0-token lên timeline Director/HQ để cả Human thấy ngay,
-    **tuyệt đối không steer** Lead/Peer/Lens). Mọi lượt soi ghi vào
-    `~/.alliance-work/rooms/<id>/radar/events.jsonl`.
+  - **2 bất biến Demon khóa cứng bằng code & sổ JSONL v2 phẳng:** **`evidence_bound_verdict`** (mọi
+    `WARN`/`FAIL` thiếu bằng chứng gốc `file:line`/commit SHA/diff hunk/log excerpt bị **tự loại bỏ**
+    hoàn toàn; System 1 chỉ xuất xác suất số) và **`signal_only_escalation`** (khóa cứng `card-only`
+    + Conditional Hard Gate, **tuyệt đối không bơm prompt/turn** vào worker, Lead hay Director;
+    `PASS` im lặng hoàn toàn; `FAIL` gắn thẻ `alliance-alert` 0-token lên timeline Director/HQ).
+    Mọi phát hiện và override ghi phẳng từng dòng v2 vào `~/.alliance-work/rooms/<id>/radar/events.jsonl`
+    (0 dòng `PASS`).
+  - **Observer System 1 → System 2 & quét `srcwalk`:** bật tùy chọn **System 1** (`/v1/decisions`
+    hoặc Jev) để sàng lọc nhanh 31 câu hỏi chuẩn hóa rồi chỉ đẩy ca nghi ngờ sang **System 2** mạnh
+    (Opus / Neon ở `high`+ effort, khóa cứng `card-only`, tự loại bỏ kết luận thiếu bằng chứng gốc
+    và không bao giờ bơm prompt). Quản lý qua tab **Alliance Work → Observer** hoặc CLI
+    `alliance-work observer status | test | scan [path] [--max-chunks N] [--force]` (dùng
+    `srcwalk deps`, tự fallback về import graph có sẵn; xem
+    [Observer pipeline and srcwalk sweep](operations.md#observer-pipeline-and-srcwalk-sweep)).
 
 ### Watcher & Observer tất định
 
@@ -160,8 +179,8 @@ và `peer` không có quyền quyết định nghiệm thu):
 
 ```sh
 alliance-work verify --scenario NAME [--kind test|runtime|analysis] [--base BASE_SHA] -- COMMAND ARGS
-alliance-work accept --agent ID --report /abs/report.json [--dry-run]
-alliance-work accept --agent LEAD_ID --report /abs/runtime-report.json --product /abs/journey.json [--integration /abs/plan.json] [--dry-run]
+alliance-work accept --agent ID --report /abs/report.json [--override-radar TEXT] [--dry-run]
+alliance-work accept --agent LEAD_ID --report /abs/runtime-report.json --product /abs/journey.json [--integration /abs/plan.json] [--override-radar TEXT] [--dry-run]
 alliance-work reject --agent ID --reason 'Thiếu bằng chứng...' [--rework 'Sửa cụ thể...' | --park]
 alliance-work close --agent ID[,ID...] --reason 'Đã thay bằng lane mới'
 ```
@@ -170,17 +189,21 @@ alliance-work close --agent ID[,ID...] --reason 'Đã thay bằng lane mới'
   tích), khóa chặt checkout, `HEAD`/`--base`, file tracked/untracked, `--input`, `--artifact` và
   `--unverified` vào report nằm ngoài thư mục code. Code đổi trong lúc chạy sẽ trả `STALE`.
 - `accept` kiểm tra đúng report `verify` in ra, tự nhận diện Git worktree cùng repository (giữ nguyên
-  checkout và `HEAD` SHA), hỗ trợ `--dry-run` để kiểm toàn bộ blocker cùng cảnh báo mềm
-  `radarWarnings` từ Radar (Soft Accept Gate — không hard-block `accept`), và `--analysis-root` cho
-  bundle phân tích ngoài Git. Peer/Lens/Supervisor đóng bằng technical accept; Lead/Director (hoặc HQ
-  cũ) yêu cầu product accept (`--product JOURNEY.json` với `runtime` report) hoặc quyết định từ Human
-  ([chi tiết](operations.md#closing-work-by-decision), [product acceptance](operations.md#product-acceptance)).
+  checkout và `HEAD` SHA), hỗ trợ `--dry-run` (không ghi SQLite/JSONL) để kiểm toàn bộ blocker cùng
+  **Conditional Hard Gate** (chặn cứng 4 lỗi critical Radar trừ khi Director/HQ/Human dùng
+  `--override-radar "<lý do >=16 ký tự>"`; các lỗi còn lại báo `radarWarnings` mềm), và
+  `--analysis-root` cho bundle phân tích ngoài Git. Peer/Lens/Supervisor đóng bằng technical accept;
+  Lead/Director (hoặc HQ cũ) yêu cầu product accept (`--product JOURNEY.json` với `runtime` report)
+  hoặc quyết định từ Human ([chi tiết](operations.md#closing-work-by-decision),
+  [product acceptance](operations.md#product-acceptance)).
 - `reject --rework TEXT` vừa ghi reject vừa gửi yêu cầu làm lại qua `tell` trong một bước; bỏ
   `--rework` sẽ in cảnh báo rõ để tránh bỏ quên child ở trạng thái idle (thêm `--park` nếu cố ý để
   chờ). Chạm 3 lần reject sẽ gửi anomaly cho Supervisor.
 - `close` dùng cho lane kết thúc không đánh giá chất lượng (bị thay thế, hủy, park).
 - Sau khi `accept` hoặc `close` và `lifecycle.state` báo `archivable` (không còn nghĩa vụ mở hay
   blocker), owner merge code, dọn worktree sạch và archive session bằng native `archive_agent`.
+  Khi agent cuối cùng trong một Paseo workspace tạm (worktree hoặc scratch/temp) được archive,
+  plugin tự archive workspace rỗng đó mà không bao giờ chạm tới thư mục project bền vững của người dùng.
 - Nhãn quyết định phân biệt **AI · role · harness · runtime model** (đọc từ runtime thật tại thời
   điểm quyết định, hoặc **unknown model** nếu thiếu) với **Human**.
 
@@ -191,13 +214,13 @@ alliance-work close --agent ID[,ID...] --reason 'Đã thay bằng lane mới'
   phase, nghĩa vụ mở). Khi Paseo compact, Alliance gửi lời nhắc regrounding đọc lại assignment,
   bảng yêu cầu và `obligations list`, đồng thời khuyến nghị xoay sang session mới ở mốc ≥ 2 lần
   compact.
-- **Nghĩa vụ bền vững (`obligations`):** lưu đầu việc quan trọng cần sống qua nhiều session/archive
-  ([schema](operations.md#durable-obligations)):
+- **Nghĩa vụ bền vững (`obligations`):** lưu đầu việc quan trọng theo `scope` (`p0`/`milestone`/`backlog`), mặc định `obligations list` chỉ trả về mục `open` thuộc P0 + Active Milestone (tự chuyển `dormant` sau >24h không hoạt động + nén archive) ([schema](operations.md#durable-obligations)):
 
 ```sh
 alliance-work obligations add --file obligation.json
-alliance-work obligations action --file action.json   # observe | reconcile | handoff | fulfill | cancel
-alliance-work obligations list [--owner ID|Human]
+alliance-work obligations action --file action.json   # observe | reconcile | handoff | reopen | fulfill | cancel
+alliance-work obligations list [--owner ID|Human] [--room ID] [--scope p0|milestone|backlog] [--milestone NAME] [--include-dormant] [--all]
+alliance-work obligations milestone [get | set NAME | clear] [--room ID]
 alliance-work obligations history --key KEY
 ```
 
@@ -220,7 +243,7 @@ native `agy acp`, chỉ cho phép Gemini và chọn effort ngay trong model ID).
 trong `<alliance-home>/routing.json` (install tạo sẵn từ `room/routing.json` nếu chưa có, update
 không ghi đè), gồm chuỗi fallback theo capability tier (`orchestrate`, `code-standard`, `code-hard`,
 `review-correctness`, `review-architecture`, `review-challenge` tự ép 2 họ model khác nhau,
-`radar`, `mechanical`):
+`observer-verify`, `radar`, `mechanical`):
 
 - **Lọc sống & né quota:** Director/HQ và Lead chỉ nhận bảng route đã lọc theo harness đang cài, catalog sống
   và trạng thái quota; chạy `alliance-work route resolve --tier TIER [--role ROLE]` để lấy exact

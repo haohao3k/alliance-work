@@ -15,6 +15,7 @@ import {
   isDirectorRole,
   type memberLaunch,
   ProductAcceptance,
+  type RadarOverrideRecord,
   type RoleName,
   type RoomRecord,
 } from "../shared/contracts";
@@ -27,6 +28,14 @@ import {
   workspaceNamingInstruction,
   workspaceTitle,
 } from "../shared/naming";
+import type {
+  ObserverConfigSaveInputRecord,
+  ObserverConfigStateRecord,
+  ObserverConfigTestInputRecord,
+  ObserverConfigTestOutputRecord,
+  ObserverScanRunInputRecord,
+  ObserverScanRunOutputRecord,
+} from "../shared/observer-contracts";
 import { deliverable, harnessOf, responsibleOwner } from "../shared/operations";
 import { isWorkerRole } from "../shared/radar-contracts";
 import type { ChooseAccount } from "./account-open";
@@ -36,6 +45,7 @@ import {
   acceptedContributors,
   authorizeDecision,
   authorizeHandback,
+  authorizeRadarOverride,
   describeLifecycle,
   type LiveState,
   summarizeLifecycle,
@@ -46,6 +56,7 @@ import { ClaudeProjectCatalog } from "./claude-project-catalog.mjs";
 import { currentClaudeAccount } from "./claude-runtime.mjs";
 import { ClaudeSwitch, type IdleRetirement } from "./claude-switch";
 import { failedItemId, findRolloutByItem, stripRolloutFile } from "./codex-rollout";
+import { type DecisionFetch, testDecisionEndpoint } from "./decision-model";
 import { captureDecisionActor, readDecisionActor } from "./decision-provenance";
 import { Evidence, gitCheckoutIdentity, validateAnalysisEvidence, validateEvidence } from "./evidence.mjs";
 import {
@@ -67,13 +78,21 @@ import { chooseModel } from "./model-choice";
 import { modelRouting, readUserLegacyRouting } from "./model-routing.mjs";
 import { Obligations } from "./obligations";
 import { enqueueObserverAnomaly } from "./observer";
+import {
+  readObserverConfig,
+  readObserverConfigState,
+  readObserverRuntimeCredentials,
+  saveObserverConfig,
+} from "./observer-config";
+import { runObserverSweep } from "./observer-sweep";
 import { assertNoLinks, verifyProfile } from "./profile-integrity.mjs";
 import { skillCatalog } from "./project-skills.mjs";
 import { providerSignIn, SignIn } from "./provider-signin";
 import { createQuotaReader } from "./quota-readers";
 import { RadarEngine, type TimelineEntryLike } from "./radar-engine";
-import type { RadarJudgeRunner } from "./radar-judge";
-import { singletonCreationRefusal } from "./role-gate";
+import { type RadarJudgeRunner, resolveSystem2DisplayRoute, type System2VerifierRunner } from "./radar-judge";
+import { validateRadarOverrideJustification } from "./radar-rules";
+import { scratchCwdRefusal, singletonCreationRefusal } from "./role-gate";
 import {
   buildEffectiveRoutingPrompt,
   evaluateRoutingState,
@@ -87,6 +106,7 @@ import {
 import { scopedMcpServers } from "./scoped-mcp.mjs";
 import { type MemberAgent, type MemberRecord, newTurn, RoomStore } from "./store";
 import { AllianceWatcher } from "./watcher";
+import { archiveEmptyEphemeralWorkspace } from "./workspace-hygiene";
 
 const exec = promisify(execFile);
 
@@ -279,6 +299,8 @@ export class AllianceRuntime {
   accountSweep!: AccountSweep;
   private signInTracker?: SignIn;
   private pendingRadarJudgeRunner?: RadarJudgeRunner | null;
+  private pendingSystem2Runner?: System2VerifierRunner | null;
+  private pendingDecisionFetch?: DecisionFetch | null;
   private routingCatalogCache = new RoutingCatalogCache();
 
   get signIn() {
@@ -323,6 +345,7 @@ export class AllianceRuntime {
   private readonly claudeProjectCatalog = new ClaudeProjectCatalog();
   private roomWrite: Promise<unknown> = Promise.resolve();
   private assignmentWrite: Promise<unknown> = Promise.resolve();
+  private readonly workspaceArchiveInFlight = new Set<string>();
 
   constructor(
     home: string,
@@ -341,6 +364,16 @@ export class AllianceRuntime {
     this.radar?.setJudgeRunner(runner ?? null);
   }
 
+  setSystem2VerifierRunner(runner: System2VerifierRunner | null | undefined) {
+    this.pendingSystem2Runner = runner ?? null;
+    this.radar?.setSystem2Runner(runner ?? null);
+  }
+
+  setDecisionFetch(fetchFn: DecisionFetch | null | undefined) {
+    this.pendingDecisionFetch = fetchFn ?? null;
+    this.radar?.setDecisionFetch(fetchFn ?? null);
+  }
+
   async ready() {
     await noLinks(this.home);
     this.manifest = JSON.parse(await readFile(join(this.home, "profiles.json"), "utf8"));
@@ -356,6 +389,8 @@ export class AllianceRuntime {
       root: this.manifest.root,
       manifest: this.manifest,
       judgeRunner: this.pendingRadarJudgeRunner,
+      system2Runner: this.pendingSystem2Runner,
+      decisionFetch: this.pendingDecisionFetch,
     });
     this.watcher = new AllianceWatcher(this.store, undefined, {
       onAnomaly: (event) => {
@@ -364,6 +399,9 @@ export class AllianceRuntime {
           .catch(() => undefined);
       },
       radarAlerts: (agentId) => this.radar.pendingAlerts(agentId),
+      onSweepTick: (now) => {
+        this.obligations.sweepStale(now);
+      },
     });
     this.claudeSwitch = new ClaudeSwitch(this.home, this.store, undefined, undefined, async (member) => {
       const selection = await this.choose({
@@ -790,10 +828,20 @@ export class AllianceRuntime {
     if (!identity) return;
     const existing = this.store.member(agent.id);
     if (existing?.assignment) {
+      const updates: Partial<MemberRecord> = {};
       if (agent.parentAgentId) {
-        this.store.updateMember(agent.id, { parentId: agent.parentAgentId, cwd: agent.cwd });
-        const updated = this.store.member(agent.id);
-        if (updated) await this.syncAssignmentOwner(updated.assignment, responsibleOwner(updated));
+        updates.parentId = agent.parentAgentId;
+        updates.cwd = agent.cwd;
+      }
+      if (agent.workspaceId && agent.workspaceId !== existing.workspaceId) {
+        updates.workspaceId = agent.workspaceId;
+      }
+      if (Object.keys(updates).length) {
+        this.store.updateMember(agent.id, updates);
+        if (agent.parentAgentId) {
+          const updated = this.store.member(agent.id);
+          if (updated) await this.syncAssignmentOwner(updated.assignment, responsibleOwner(updated));
+        }
       }
       return;
     }
@@ -808,6 +856,7 @@ export class AllianceRuntime {
       this.store.updateMember(agent.id, {
         assignment,
         cwd: agent.cwd,
+        workspaceId: agent.workspaceId ?? existing.workspaceId,
         parentId: agent.parentAgentId ?? existing.parentId,
       });
       return;
@@ -820,6 +869,7 @@ export class AllianceRuntime {
       parentId: agent.parentAgentId,
       assignment,
       cwd: agent.cwd,
+      workspaceId: agent.workspaceId ?? null,
       lastOutcome: null,
       resultPath: null,
       decision: "open",
@@ -841,6 +891,8 @@ export class AllianceRuntime {
     if (!previous) {
       const singleton = await singletonCreationRefusal({ provider, cwd: room.cwd }, paseo, this);
       if (singleton) throw new Error(singleton);
+      const scratch = await scratchCwdRefusal({ provider, cwd: room.cwd, roomId: room.id }, paseo, this);
+      if (scratch) throw new Error(scratch);
     }
     const selected = await this.selectModel(
       room.id,
@@ -864,6 +916,7 @@ export class AllianceRuntime {
         parentId: null,
         assignment,
         cwd: room.cwd,
+        workspaceId: room.workspaceId,
         lastOutcome: null,
         resultPath: null,
         decision: "open",
@@ -898,21 +951,34 @@ export class AllianceRuntime {
   async recoveryContext(id: string) {
     const member = this.store.member(id);
     if (!member) return "";
-    const open = this.obligations.list(id).filter((o) => o.state === "open");
+    const open = this.obligations.list({ ownerId: id });
     const lines = [
       `Assignment: ${member.assignment}`,
       `Handback phase: ${member.handbackPhase ?? "active"}`,
-      ...(open.length ? [`Open obligations: ${open.map((o) => o.key).join(", ")}`] : []),
+      ...(open.length
+        ? [`Active P0/milestone obligations: ${open.map((o) => `${o.key}[${o.scope}]`).join(", ")}`]
+        : []),
     ];
     const notice = regrounding(member);
     if (notice) lines.push(notice);
     return lines.join("\n");
   }
 
+  static formatPokeTellPayload(message: string): string {
+    return [
+      "[Caller: poke — Paseo MCP Gateway]",
+      "Respond concisely with ONLY this mandatory JSON block (no raw hashes, no verbose prose):",
+      '{"status": "...", "p0_repo": "...", "active_lead": "...", "human_tradeoff_required": false}',
+      "If and ONLY if human_tradeoff_required is true, attach ONE short question on a single line below the JSON block to forward to the Human; otherwise attach no extra text.",
+      "",
+      message,
+    ].join("\n");
+  }
+
   async tell(
     id: string,
     message: string,
-    options: { interrupt?: boolean; actorId?: string | null } = {},
+    options: { interrupt?: boolean; actorId?: string | null; caller?: string } = {},
     paseo: PaseoApi,
   ) {
     const trimmed = message.trim();
@@ -928,6 +994,10 @@ export class AllianceRuntime {
           `Supervisor ${actor.id} is read-only and may only report to the Director; steering ${member.role} ${id} is forbidden.`,
         );
       }
+    }
+    const callerTag = options.caller?.trim().toLowerCase();
+    if (callerTag === "poke" && !isDirectorRole(member.role)) {
+      throw new Error(`Caller "poke" may only message the singleton Director/HQ, not ${member.role} ${id}.`);
     }
     if (member.archivedAt)
       throw new Error(`Member ${id} is archived; hand off or start a fresh session instead of messaging it.`);
@@ -949,7 +1019,8 @@ export class AllianceRuntime {
     const mode = options.interrupt ? ("interrupt" as const) : ("steer" as const);
     const messageId = randomUUID();
     const recover = regrounding(member);
-    const payload = recover ? `${trimmed}\n\n${recover}` : trimmed;
+    const body = callerTag === "poke" ? AllianceRuntime.formatPokeTellPayload(trimmed) : trimmed;
+    const payload = recover ? `${body}\n\n${recover}` : body;
     this.store.notePluginMessage(id, messageId, Date.now());
     await handle.send(payload, { messageId, activeTurnBehavior: mode });
     if (recover) this.store.toldCompaction(id);
@@ -1245,19 +1316,39 @@ export class AllianceRuntime {
       await this.sweepClient?.retireIdle?.(agent.id, new Date(live.updatedAt).toISOString());
   }
 
-  async archived(id: string) {
+  async archived(
+    id: string,
+    options?: { workspaceId?: string | null; cwd?: string | null; paseo?: PaseoApi },
+  ) {
+    if (this.store.readOnly) return;
     const member = this.store.member(id);
-    if (!member) return;
-    this.store.updateMember(id, {
-      archivedAt: new Date().toISOString(),
-      handbackPhase: "archived",
-      activeTurnStartedAt: null,
-      stall: undefined,
-      approvals: undefined,
-      supervisorHealth: undefined,
-      humanEscalation: undefined,
+    if (member) {
+      this.store.updateMember(id, {
+        archivedAt: new Date().toISOString(),
+        handbackPhase: "archived",
+        activeTurnStartedAt: null,
+        stall: undefined,
+        approvals: undefined,
+        supervisorHealth: undefined,
+        humanEscalation: undefined,
+        ...(options?.workspaceId && !member.workspaceId ? { workspaceId: options.workspaceId } : {}),
+      });
+      this.watcher?.activity.noteArchived(id);
+    }
+    const api = options?.paseo ?? this.pluginApi ?? this.sweepClient;
+    if (!api) return;
+    await archiveEmptyEphemeralWorkspace({
+      allianceHome: this.home,
+      readOnly: Boolean(this.store.readOnly),
+      store: this.store,
+      paseo: api,
+      agentId: id,
+      excludeAgentId: id,
+      workspaceId: options?.workspaceId ?? member?.workspaceId ?? null,
+      cwd: options?.cwd ?? member?.cwd ?? null,
+      roomId: member?.roomId ?? null,
+      inFlight: this.workspaceArchiveInFlight,
     });
-    this.watcher?.activity.noteArchived(id);
   }
 
   async list(paseo: PaseoApi, options?: { readOnly?: boolean }) {
@@ -1352,6 +1443,7 @@ export class AllianceRuntime {
             decidedBy: d.decidedBy,
             authorizedBy: d.authorizedBy,
             source: d.source,
+            radarOverride: d.radarOverride,
           });
           if (parsed.success && (latest.get(d.agentId)?.at ?? "") < parsed.data.at)
             latest.set(d.agentId, parsed.data);
@@ -1378,14 +1470,16 @@ export class AllianceRuntime {
         ...ownerState(responsibleOwner(member), members),
         ownerRevision: member.ownership?.revision ?? 0,
         ownerEvidence: member.ownership?.evidence ?? null,
-        lastAcceptance: latest.get(member.id) ?? null,
+        lastAcceptance: latest.get(member.id) ?? member.lastAcceptance ?? null,
         lastTurnId: member.lastTurnId ?? null,
         decisionBy: member.decisionBy ?? undefined,
         decisionScope: member.decisionScope ?? null,
         liveActivity: this.watcher?.liveActivity(member.id),
         lifecycle: lifecycles[index],
       })),
-      obligations: this.obligations.list().map((o) => ({ ...o, ...ownerState(o.ownerId, members) })),
+      obligations: this.obligations
+        .list(undefined, { readOnly: options?.readOnly })
+        .map((o) => ({ ...o, ...ownerState(o.ownerId, members) })),
       watcherHealth: { ...this.watcherHealth, daemon: this.daemon },
       lifecycleSummary: summarizeLifecycle(lifecycles),
     };
@@ -1406,6 +1500,7 @@ export class AllianceRuntime {
       park?: boolean;
       checkout?: string;
       dryRun?: boolean;
+      overrideRadar?: string;
     } = {},
   ) {
     if (actorId === undefined)
@@ -1426,6 +1521,8 @@ export class AllianceRuntime {
       throw new Error("Rework is sent with a rejection (reject --rework)");
     if (options.park && decision !== "rejected") throw new Error("--park applies to reject only");
     if (options.park && options.rework) throw new Error("Choose --rework TEXT or --park, not both");
+    if (options.overrideRadar !== undefined && decision !== "accepted")
+      throw new Error("--override-radar applies to accept only");
     if (options.checkout && (decision !== "accepted" || analysisRoot))
       throw new Error("--checkout applies to accept of a checkout report, not to --analysis-root");
     if (options.checkout && !isAbsolute(options.checkout)) throw new Error("--checkout must be absolute");
@@ -1474,6 +1571,8 @@ export class AllianceRuntime {
     let contributors: ReturnType<typeof acceptedContributors> = [];
     let contributorsStamp = "";
     let radarWarnings: string[] = [];
+    let radarOverrideDraft: Omit<RadarOverrideRecord, "at"> | undefined;
+    let unusedOverrideNotice: string | undefined;
 
     if (decision === "accepted") {
       const blockers: string[] = [];
@@ -1583,18 +1682,47 @@ export class AllianceRuntime {
         }
       }
 
-      const uniqueBlockers = [...new Set(blockers)];
-      if (this.radar && (options.dryRun || uniqueBlockers.length === 0)) {
-        const softGate = await this.radar
-          .evaluateAcceptSoftGate({
+      if (this.radar && (options.dryRun || blockers.length === 0)) {
+        const gate = await this.radar
+          .evaluateAcceptGate({
             agentId: id,
             checkout,
             candidate,
             paseo: paseo ?? this.pluginApi ?? this.sweepClient ?? null,
+            dryRun: Boolean(options.dryRun),
           })
           .catch(() => null);
-        radarWarnings = softGate?.warnings ?? [];
+        radarWarnings = gate?.warnings ?? [];
+        if (options.overrideRadar !== undefined) {
+          const checked = validateRadarOverrideJustification(options.overrideRadar);
+          if (!checked.ok) {
+            blockers.push(checked.error);
+          } else if (gate && gate.criticalBlockers.length > 0) {
+            try {
+              const actorRole = authorizeRadarOverride(this.store, id, actorId, gate.criticalRuleIds);
+              radarOverrideDraft = {
+                actorId,
+                actorRole,
+                overriddenRuleIds: gate.criticalRuleIds,
+                justification: checked.justification,
+                candidateSha: gate.headSha ?? report?.candidate?.head ?? candidate,
+              };
+              radarWarnings = [
+                ...gate.criticalBlockers.map((b) => b.replace("[Radar HARD BLOCK", "[Radar OVERRIDDEN")),
+                ...radarWarnings,
+              ];
+            } catch (err) {
+              blockers.push(err instanceof Error ? err.message : String(err));
+            }
+          } else {
+            unusedOverrideNotice =
+              "No critical Radar hard blockers were active; --override-radar was unused.";
+          }
+        } else if (gate && gate.criticalBlockers.length > 0) {
+          blockers.push(...gate.criticalBlockers);
+        }
       }
+      const uniqueBlockers = [...new Set(blockers)];
       if (options.dryRun) {
         return {
           saved: false as const,
@@ -1632,10 +1760,16 @@ export class AllianceRuntime {
         allowedInputRoots,
       );
     authorizeDecision(this.store, id, actorId);
+    if (radarOverrideDraft) {
+      authorizeRadarOverride(this.store, id, actorId, radarOverrideDraft.overriddenRuleIds);
+    }
     if (product && integrationStamp(acceptedContributors(this.store, id)) !== contributorsStamp)
       throw new Error("Accepted contributions changed during product review; verify and accept again");
 
     const at = new Date().toISOString();
+    const radarOverride: RadarOverrideRecord | undefined = radarOverrideDraft
+      ? { ...radarOverrideDraft, at }
+      : undefined;
     const record = `${JSON.stringify(
       {
         agentId: id,
@@ -1654,6 +1788,7 @@ export class AllianceRuntime {
         verificationArtifact,
         product,
         integration,
+        ...(radarOverride ? { radarOverride } : {}),
         at,
       },
       null,
@@ -1665,6 +1800,19 @@ export class AllianceRuntime {
 
     const nextReworkCount =
       decision === "rejected" ? (member.reworkCount ?? 0) + 1 : (member.reworkCount ?? 0);
+
+    const committedAcceptance = Acceptance.parse({
+      decision,
+      kind: report?.kind ?? null,
+      candidate,
+      target: report?.target ?? null,
+      at,
+      evidence: path,
+      ...(product ? { product } : {}),
+      decisionActor,
+      decidedBy: actorId,
+      ...(radarOverride ? { radarOverride } : {}),
+    });
 
     this.store.updateMember(id, {
       decision,
@@ -1684,7 +1832,21 @@ export class AllianceRuntime {
             dispositionDigest: createHash("sha256").update(record).digest("hex"),
           }
         : undefined,
+      lastAcceptance: committedAcceptance,
+      ...(radarOverride ? { radarOverride } : {}),
     });
+
+    if (radarOverride && this.radar) {
+      await this.radar.recordOverride({
+        roomId: room.id,
+        targetAgentId: id,
+        actorId: radarOverride.actorId,
+        actorRole: radarOverride.actorRole,
+        candidateSha: radarOverride.candidateSha,
+        overriddenRuleIds: radarOverride.overriddenRuleIds,
+        justification: radarOverride.justification,
+      });
+    }
 
     if (decision === "rejected" && nextReworkCount >= 3) {
       enqueueObserverAnomaly(
@@ -1715,15 +1877,37 @@ export class AllianceRuntime {
       }
     }
 
+    if (
+      (decision === "accepted" || decision === "closed") &&
+      !this.store.readOnly &&
+      (member.archivedAt || member.handbackPhase === "archived")
+    ) {
+      const api = paseo ?? this.pluginApi ?? this.sweepClient;
+      if (api) {
+        await archiveEmptyEphemeralWorkspace({
+          allianceHome: this.home,
+          readOnly: Boolean(this.store.readOnly),
+          store: this.store,
+          paseo: api,
+          agentId: id,
+          workspaceId: member.workspaceId ?? null,
+          cwd: member.cwd ?? null,
+          roomId: member.roomId,
+          inFlight: this.workspaceArchiveInFlight,
+        });
+      }
+    }
+
     const rejectionWarning =
       decision === "rejected" && !options.rework && !options.park
         ? `Rejection recorded without --rework: ${id} was NOT woken and stays idle until you pass --rework TEXT, run alliance-work tell, or close the lane.`
         : undefined;
     const radarWarning =
       decision === "accepted" && radarWarnings.length > 0
-        ? `Radar soft accept gate surfaced ${radarWarnings.length} finding(s) (non-blocking): ${radarWarnings.slice(0, 3).join(" | ")}`
+        ? `Radar accept gate surfaced ${radarWarnings.length} notice(s): ${radarWarnings.slice(0, 3).join(" | ")}`
         : undefined;
-    const warning = [rejectionWarning, radarWarning].filter(Boolean).join("\n") || undefined;
+    const warning =
+      [rejectionWarning, radarWarning, unusedOverrideNotice].filter(Boolean).join("\n") || undefined;
 
     return {
       saved: true as const,
@@ -1732,7 +1916,103 @@ export class AllianceRuntime {
       ...(delivered ? { rework: delivered } : {}),
       ...(warning ? { warning } : {}),
       ...(radarWarnings.length ? { radarWarnings } : {}),
+      ...(radarOverride ? { radarOverride } : {}),
     };
+  }
+
+  async observerConfigState(): Promise<ObserverConfigStateRecord> {
+    const loaded = await readObserverConfig(this.home);
+    const resolvedSystem2 = await resolveSystem2DisplayRoute(
+      this.home,
+      this.manifest.root,
+      this.manifest,
+      loaded.config.system2,
+    ).catch(() => null);
+    return readObserverConfigState(this.home, { resolvedSystem2 });
+  }
+
+  async saveObserverConfig(input: ObserverConfigSaveInputRecord): Promise<ObserverConfigStateRecord> {
+    const saved = await saveObserverConfig(this.home, input, {
+      readOnly: Boolean(this.store.readOnly),
+    });
+    const resolvedSystem2 = await resolveSystem2DisplayRoute(
+      this.home,
+      this.manifest.root,
+      this.manifest,
+      saved.system2,
+    ).catch(() => null);
+    return {
+      ...saved,
+      resolvedSystem2,
+    };
+  }
+
+  async testObserverEndpoint(
+    input: ObserverConfigTestInputRecord,
+    requireGrant: (grant: string | undefined) => Promise<void>,
+  ): Promise<ObserverConfigTestOutputRecord> {
+    const saved = await readObserverRuntimeCredentials(this.home);
+    const hasUnsavedKey = Boolean(input.apiKey && input.apiKey.trim().length > 0);
+    const trimmedEndpoint = input.endpoint?.trim();
+    const hasUnsavedEndpoint =
+      trimmedEndpoint !== undefined &&
+      trimmedEndpoint.length > 0 &&
+      trimmedEndpoint !== saved.config.system1.endpoint.trim();
+
+    if (hasUnsavedKey || hasUnsavedEndpoint) {
+      await requireGrant(input.grant);
+    }
+
+    const endpoint = trimmedEndpoint || saved.config.system1.endpoint;
+    const adapter = input.adapter ?? saved.config.system1.adapter;
+    const model = input.model?.trim() || saved.config.system1.model;
+    const timeoutMs = input.timeoutMs ?? saved.config.system1.timeoutMs;
+    const apiKey = hasUnsavedKey ? (input.apiKey?.trim() ?? null) : saved.apiKey;
+
+    return testDecisionEndpoint({
+      adapter,
+      endpoint,
+      model,
+      apiKey,
+      timeoutMs,
+      fetchFn: this.pendingDecisionFetch ?? undefined,
+    });
+  }
+
+  async runObserverScan(
+    input: ObserverScanRunInputRecord,
+    paseo?: PaseoApi,
+  ): Promise<ObserverScanRunOutputRecord> {
+    const api = paseo ?? this.pluginApi ?? this.sweepClient;
+    const isBusy = async (): Promise<boolean> => {
+      const activeWorkers = this.store
+        .members()
+        .some((m) => !m.archivedAt && isWorkerRole(m.role) && m.activeTurnStartedAt != null);
+      if (activeWorkers) return true;
+      if (!api) return false;
+      try {
+        const listed = await api.agents.list();
+        return listed.entries.some(
+          ({ agent }) =>
+            !agent.archivedAt &&
+            Boolean(allianceProvider(agent.provider)) &&
+            (agent.status === "running" || Boolean(agent.activeTurn)),
+        );
+      } catch {
+        return false;
+      }
+    };
+
+    return runObserverSweep({
+      home: this.home,
+      root: this.manifest.root,
+      manifest: this.manifest,
+      input,
+      isBusy,
+      readOnly: Boolean(this.store.readOnly),
+      fetchFn: this.pendingDecisionFetch ?? undefined,
+      system2Runner: this.pendingSystem2Runner,
+    });
   }
 
   async close() {

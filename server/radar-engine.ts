@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, extname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type { PaseoApi } from "@getpaseo/client";
@@ -14,22 +14,50 @@ import { BELOW_HIGH_EFFORTS } from "../shared/model-rules.mjs";
 import { responsibleOwner } from "../shared/operations";
 import {
   isWorkerRole,
+  type RadarAcceptGateResultRecord,
+  RadarAlertLine,
+  type RadarAlertLineRecord,
   type RadarCheckVerdictRecord,
   type RadarEvent,
   RadarEventRecord,
   type RadarGateName,
   type RadarLayer1SignalRecord,
+  RadarLedgerLine,
+  type RadarLedgerLineRecord,
+  RadarOverrideLine,
+  type RadarOverrideLineRecord,
   type RadarSnapshotRecord,
-  type RadarSoftGateResultRecord,
+  type RadarSystem1Summary,
+  type RadarSystem2Summary,
 } from "../shared/radar-contracts";
 import type { LiveActivityAlert } from "./activity-monitor";
 import { decisionChain } from "./authority";
-import { REQUEST_UNKNOWN } from "./instructions";
-import { assertNoLinks } from "./profile-integrity.mjs";
-import { type RadarJudgeManifest, type RadarJudgeRunner, runRadarJudge } from "./radar-judge";
 import {
-  enforceEvidenceBoundVerdicts,
+  buildDecisionInput,
+  buildDecisionQuestions,
+  computeLayer0Facts,
+  type DecisionBatchResult,
+  type DecisionCheckEvaluation,
+  type DecisionFetch,
+  type Layer0ContextOverrides,
+  runDecisionModelBatch,
+} from "./decision-model";
+import { REQUEST_UNKNOWN } from "./instructions";
+import { readObserverRuntimeCredentials, redactObserverSecret } from "./observer-config";
+import { assertNoLinks } from "./profile-integrity.mjs";
+import {
+  type RadarJudgeManifest,
+  type RadarJudgeRunner,
+  runRadarJudge,
+  runSystem2Verifier,
+  type System2VerifierRunner,
+} from "./radar-judge";
+import {
   evaluateSignalOnlyEscalation,
+  filterEvidenceBoundVerdicts,
+  hasConcretePrimaryEvidence,
+  isCriticalHardBlockRule,
+  normalizeRadarRuleId,
   RADAR_RULE_BY_ID,
   rulesForGate,
 } from "./radar-rules";
@@ -133,8 +161,11 @@ export interface RadarEngineOptions {
   root: string;
   manifest?: RadarJudgeManifest | null;
   judgeRunner?: RadarJudgeRunner | null;
+  system2Runner?: System2VerifierRunner | null;
+  decisionFetch?: DecisionFetch | null;
   now?: () => number;
   judgeTimeoutMs?: number;
+  system2TimeoutMs?: number;
 }
 
 const VERDICT_RANK: Record<RadarCheckVerdictRecord["status"], number> = {
@@ -557,18 +588,31 @@ export function buildActivityAnomalySignal(
   };
 }
 
-/** Merge Layer 1 deterministic verdicts and Layer 2 LLM verdicts without allowing LLM to erase concrete Layer 1 FAILs. */
+export interface MergedRadarVerdicts {
+  verdicts: RadarCheckVerdictRecord[];
+  discardedCount: number;
+}
+
+/** Merge Layer 1 deterministic verdicts and Layer 2/System 2 verdicts without erasing concrete Layer 1 FAILs. */
 export function mergeRadarVerdicts(
   layer1Signals: readonly RadarLayer1SignalRecord[],
   layer2Verdicts: readonly RadarCheckVerdictRecord[],
-): RadarCheckVerdictRecord[] {
+  options: { dismissedFalsePositives?: readonly string[] } = {},
+): MergedRadarVerdicts {
   const merged = new Map<string, RadarCheckVerdictRecord>();
+  const dismissed = new Set((options.dismissedFalsePositives ?? []).map(normalizeRadarRuleId));
 
   for (const signal of layer1Signals) {
-    const existing = merged.get(signal.checkId);
+    const ruleId = normalizeRadarRuleId(signal.checkId);
+    // Allow System 2 false-positive dismissal to clear non-FAIL heuristic hints (e.g. silent-hang UNVERIFIED_RISK),
+    // while NEVER allowing concrete deterministic Layer-1 FAILs (secrets, skipped tests) to be silently erased.
+    if (signal.status !== "FAIL" && dismissed.has(ruleId)) {
+      continue;
+    }
+    const existing = merged.get(ruleId);
     const candidate: RadarCheckVerdictRecord = {
-      checkId: signal.checkId,
-      suite: RADAR_RULE_BY_ID.get(signal.checkId)?.suite ?? signal.suite,
+      checkId: ruleId,
+      suite: RADAR_RULE_BY_ID.get(ruleId)?.suite ?? signal.suite,
       status: signal.status,
       urgency: signal.urgency,
       evidence: redact(signal.evidence),
@@ -577,35 +621,198 @@ export function mergeRadarVerdicts(
       ...(signal.verificationStep ? { verificationStep: redact(signal.verificationStep) } : {}),
     };
     if (!existing || VERDICT_RANK[candidate.status] > VERDICT_RANK[existing.status]) {
-      merged.set(signal.checkId, candidate);
+      merged.set(ruleId, candidate);
     }
   }
 
-  for (const verdict of layer2Verdicts) {
-    const existing = merged.get(verdict.checkId);
+  for (const rawVerdict of layer2Verdicts) {
+    const ruleId = normalizeRadarRuleId(rawVerdict.checkId);
+    const verdict: RadarCheckVerdictRecord = {
+      ...rawVerdict,
+      checkId: ruleId,
+      suite: RADAR_RULE_BY_ID.get(ruleId)?.suite ?? rawVerdict.suite,
+    };
+    const existing = merged.get(ruleId);
     if (!existing) {
-      merged.set(verdict.checkId, verdict);
+      merged.set(ruleId, verdict);
       continue;
     }
     if (VERDICT_RANK[verdict.status] > VERDICT_RANK[existing.status]) {
-      merged.set(verdict.checkId, {
+      merged.set(ruleId, {
         ...verdict,
-        evidence: verdict.evidence || existing.evidence,
+        evidence: hasConcretePrimaryEvidence(verdict.evidence) ? verdict.evidence : existing.evidence,
       });
     } else if (VERDICT_RANK[verdict.status] === VERDICT_RANK[existing.status]) {
-      merged.set(verdict.checkId, {
+      merged.set(ruleId, {
         ...existing,
         urgency: Math.max(existing.urgency, verdict.urgency),
+        evidence: hasConcretePrimaryEvidence(verdict.evidence) ? verdict.evidence : existing.evidence,
         recommendation: verdict.recommendation || existing.recommendation,
+        source: verdict.source ?? existing.source,
       });
     }
   }
 
-  return enforceEvidenceBoundVerdicts([...merged.values()]);
+  const filtered = filterEvidenceBoundVerdicts([...merged.values()]);
+  return {
+    verdicts: filtered.verdicts,
+    discardedCount: filtered.discardedCount,
+  };
 }
 
 export function radarLedgerPath(room: Pick<RoomRecord, "artifacts">): string {
   return join(room.artifacts, "radar", "events.jsonl");
+}
+
+export type ParsedRadarLedgerLine =
+  | { kind: "alerts"; alerts: RadarAlertLineRecord[] }
+  | { kind: "override"; override: RadarOverrideLineRecord }
+  | { kind: "legacy_v1"; alerts: RadarAlertLineRecord[]; event: RadarEvent };
+
+export interface ReadRadarLedgerOptions {
+  agentId?: string;
+  severity?: "WARN" | "FAIL";
+  ruleId?: string;
+  gate?: RadarGateName;
+  includeOverrides?: boolean;
+  limit?: number;
+}
+
+export interface RadarLedgerReadResult {
+  alerts: RadarAlertLineRecord[];
+  overrides: RadarOverrideLineRecord[];
+  events: RadarEvent[];
+}
+
+function normalizeIsoTimestamp(raw: string): string {
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : new Date(0).toISOString();
+}
+
+/**
+ * Parse one JSONL line from `rooms/<id>/radar/events.jsonl`:
+ * - `version: 2, kind: "radar_alert"` -> flat v2 alert line
+ * - `version: 2, kind: "radar_override"` -> immutable v2 override audit line
+ * - `version: 1` (legacy v0.3.2 multi-verdict blob) -> expanded into evidence-bound flat v2 alerts
+ *   (unbacked `WARN`/`FAIL` and `PASS` verdicts dropped!) plus legacy `RadarEvent` for compat.
+ */
+export function parseRadarLedgerLine(rawLine: string): ParsedRadarLedgerLine | null {
+  const trimmed = rawLine.trim();
+  if (!trimmed) return null;
+  let parsedJson: unknown;
+  try {
+    parsedJson = JSON.parse(trimmed);
+  } catch {
+    return null;
+  }
+  if (!parsedJson || typeof parsedJson !== "object") return null;
+  const obj = parsedJson as Record<string, unknown>;
+
+  if (obj.version === 2 && obj.kind === "radar_alert") {
+    const parsed = RadarAlertLine.safeParse(obj);
+    if (!parsed.success) return null;
+    return { kind: "alerts", alerts: [parsed.data] };
+  }
+
+  if (obj.version === 2 && obj.kind === "radar_override") {
+    const parsed = RadarOverrideLine.safeParse(obj);
+    if (!parsed.success) return null;
+    return { kind: "override", override: parsed.data };
+  }
+
+  if (obj.version === 1) {
+    const parsed = RadarEventRecord.safeParse(obj);
+    if (!parsed.success) return null;
+    const event = parsed.data;
+    const filtered = filterEvidenceBoundVerdicts(event.verdicts);
+    const normalizedTs = normalizeIsoTimestamp(event.at);
+    const alerts: RadarAlertLineRecord[] = [];
+    for (const v of filtered.verdicts) {
+      if (v.status !== "WARN" && v.status !== "FAIL") continue;
+      const ruleId = normalizeRadarRuleId(v.checkId);
+      const source =
+        v.source === "layer1" || v.source === "layer2" || v.source === "system2" ? v.source : "layer2";
+      const alert = RadarAlertLine.safeParse({
+        version: 2,
+        kind: "radar_alert",
+        eventId: `${event.id}:${ruleId}`,
+        timestamp: normalizedTs,
+        roomId: event.roomId,
+        targetAgentId: event.agentId,
+        targetRole: event.role,
+        gate: event.gate,
+        suite: RADAR_RULE_BY_ID.get(ruleId)?.suite ?? v.suite,
+        ruleId,
+        severity: v.status,
+        critical: v.status === "FAIL" && isCriticalHardBlockRule(ruleId),
+        urgency: v.urgency,
+        evidence: v.evidence.trim(),
+        recommendation: v.recommendation.trim().slice(0, 400),
+        source,
+        turnId: event.turnId,
+        headSha: event.headSha,
+        alertKey: event.alertKey,
+        dedupeKey: `${event.dedupeKey}:${ruleId}`,
+      });
+      if (alert.success) alerts.push(alert.data);
+    }
+    return { kind: "legacy_v1", alerts, event };
+  }
+
+  return null;
+}
+
+function projectV2AlertsToEvents(alerts: readonly RadarAlertLineRecord[]): RadarEvent[] {
+  const groups = new Map<string, RadarAlertLineRecord[]>();
+  for (const alert of alerts) {
+    const key = `${alert.gate}|${alert.targetAgentId}|${alert.turnId ?? ""}|${alert.headSha ?? ""}|${alert.timestamp}`;
+    const list = groups.get(key);
+    if (list) list.push(alert);
+    else groups.set(key, [alert]);
+  }
+  const projected: RadarEvent[] = [];
+  for (const group of groups.values()) {
+    const first = group[0];
+    const verdicts: RadarCheckVerdictRecord[] = group.map((a) => ({
+      checkId: a.ruleId,
+      suite: a.suite,
+      status: a.severity,
+      urgency: a.urgency,
+      evidence: a.evidence,
+      recommendation: a.recommendation,
+      source: a.source,
+    }));
+    const escalation = evaluateSignalOnlyEscalation(verdicts);
+    const hasSystem2 = group.some((a) => a.source === "system2");
+    const hasLayer2 = group.some((a) => a.source === "layer2");
+    projected.push({
+      version: 1,
+      id: first.eventId,
+      at: first.timestamp,
+      dedupeKey: first.dedupeKey,
+      gate: first.gate,
+      roomId: first.roomId,
+      agentId: first.targetAgentId,
+      role: first.targetRole,
+      turnId: first.turnId,
+      headSha: first.headSha,
+      overallStatus: escalation.overallStatus,
+      maxUrgency: escalation.maxUrgency,
+      judgeMode: hasSystem2 ? "system1-system2" : hasLayer2 ? "llm" : "layer1-only",
+      judgeModel: null,
+      judgeError: null,
+      escalated: escalation.escalate,
+      alertKey: group.find((a) => a.alertKey)?.alertKey ?? null,
+      summary: group
+        .slice(0, 3)
+        .map((a) => `${a.ruleId}:${a.severity}`)
+        .join(", "),
+      layer1Signals: [],
+      verdicts,
+      discardedCount: 0,
+    });
+  }
+  return projected;
 }
 
 function formatTimelineDigest(entries: readonly TimelineEntryLike[], turnId?: string | null): string {
@@ -683,15 +890,17 @@ async function readGitDiffReadOnly(cwd: string | undefined): Promise<string | nu
 }
 
 /**
- * Alliance Work Radar Engine v0.3.2 (PA1 Stateless 1-Shot Judge inside Paseo plugin daemon).
+ * Alliance Work Radar Engine v0.4.0 (Conditional Hard Gate + Strict Demon Invariants).
  *
  * Hard guarantees enforced in code:
  * - ZERO auto-spawn of Supervisor sessions.
- * - ZERO `send` / steering calls to Lead, Peer, or Lens (strictly read-only snapshots).
- * - Code-enforced `evidence_bound_verdict` (unanchored FAIL -> UNVERIFIED_RISK).
- * - Code-enforced `signal_only_escalation` (clean PASS -> silent log only, zero alert cards/notices).
- * - Atomic owner-only (0600/0700) JSONL persistence at `<allianceHome>/rooms/<roomId>/radar/events.jsonl`.
- * - Soft Accept Gate: surfaces findings & alert cards without ever hard-blocking `accept`.
+ * - ZERO `send` / prompt injection calls anywhere (Demon Invariant #2 `signal_only_escalation`).
+ * - Strict `evidence_bound_verdict` (Demon Invariant #1): ANY `WARN` or `FAIL` lacking concrete primary
+ *   evidence is auto-discarded (`discardedCount`); System 1 numeric triage alone NEVER emits `WARN`/`FAIL`.
+ * - Atomic owner-only (0600/0700) flat v2 JSONL persistence at `<allianceHome>/rooms/<roomId>/radar/events.jsonl`
+ *   (1 finding per line, zero prose blobs, zero `PASS` lines) with backwards-compatible v1 reader expansion.
+ * - Conditional Hard Gate on `accept`: critical evidence-bound `FAIL` rules hard-block unless overridden by
+ *   Director/HQ/Human with audited `--override-radar` justification.
  * - Full compatibility with both `director` and legacy `hq` root coordinators.
  */
 export class RadarEngine {
@@ -699,8 +908,11 @@ export class RadarEngine {
   private readonly root: string;
   private readonly manifest?: RadarJudgeManifest | null;
   private judgeRunner?: RadarJudgeRunner | null;
+  private system2Runner?: System2VerifierRunner | null;
+  private decisionFetch?: DecisionFetch | null;
   private readonly now: () => number;
   private readonly judgeTimeoutMs?: number;
+  private readonly system2TimeoutMs?: number;
   private readonly dedupeCache = new Map<string, RadarEvent>();
   private readonly inFlight = new Map<string, Promise<RadarEvent | null>>();
   private readonly ledgerQueues = new Map<string, Promise<void>>();
@@ -715,8 +927,11 @@ export class RadarEngine {
     this.root = options.root;
     this.manifest = options.manifest;
     this.judgeRunner = options.judgeRunner;
+    this.system2Runner = options.system2Runner;
+    this.decisionFetch = options.decisionFetch;
     this.now = options.now ?? Date.now;
     this.judgeTimeoutMs = options.judgeTimeoutMs;
+    this.system2TimeoutMs = options.system2TimeoutMs;
   }
 
   /** Replace or inject the stateless 1-shot LLM judge runner (used for tests or custom backends). */
@@ -724,43 +939,119 @@ export class RadarEngine {
     this.judgeRunner = runner ?? null;
   }
 
+  /** Replace or inject the System 2 Strong Reasoning Verifier runner (used for tests). */
+  setSystem2Runner(runner: System2VerifierRunner | null | undefined) {
+    this.system2Runner = runner ?? null;
+  }
+
+  /** Replace or inject the HTTP transport for System 1 Decision Model calls (used for tests). */
+  setDecisionFetch(fetchFn: DecisionFetch | null | undefined) {
+    this.decisionFetch = fetchFn ?? null;
+  }
+
   /** Pending deduplicated FAIL alerts for root coordinator timeline cards (consumed by watcher fallback too). */
   pendingAlerts(agentId: string): readonly LiveActivityAlert[] {
     return this.alertBuffer.get(agentId) ?? [];
   }
 
-  /** Read persisted radar events for a room (optionally filtered by agentId). */
-  async readEvents(
-    roomId: string,
-    options: { agentId?: string; limit?: number } = {},
-  ): Promise<RadarEvent[]> {
+  /**
+   * Read flat v2 alerts, override audit records, and backwards-compatible `events[]`
+   * from `rooms/<roomId>/radar/events.jsonl` (expanding legacy v1 lines cleanly).
+   */
+  async readLedger(roomId: string, options: ReadRadarLedgerOptions = {}): Promise<RadarLedgerReadResult> {
     let room: RoomRecord;
     try {
       room = this.store.room(roomId);
     } catch {
-      return [];
+      return { alerts: [], overrides: [], events: [] };
     }
     const path = radarLedgerPath(room);
     const text = await readFile(path, "utf8").catch((err) => {
       if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return "";
       throw err;
     });
-    if (!text.trim()) return [];
-    const events: RadarEvent[] = [];
+    if (!text.trim()) return { alerts: [], overrides: [], events: [] };
+
+    const normalizedRuleFilter = options.ruleId ? normalizeRadarRuleId(options.ruleId) : undefined;
+    const includeOverrides = options.includeOverrides !== false;
+    const alerts: RadarAlertLineRecord[] = [];
+    const v2AlertsForProjection: RadarAlertLineRecord[] = [];
+    const overrides: RadarOverrideLineRecord[] = [];
+    const legacyEvents: RadarEvent[] = [];
+
+    const matchesAlert = (alert: RadarAlertLineRecord): boolean => {
+      if (options.agentId && alert.targetAgentId !== options.agentId) return false;
+      if (options.severity && alert.severity !== options.severity) return false;
+      if (normalizedRuleFilter && normalizeRadarRuleId(alert.ruleId) !== normalizedRuleFilter) return false;
+      if (options.gate && alert.gate !== options.gate) return false;
+      return true;
+    };
+
     for (const line of text.split("\n")) {
-      const trimmed = line.trim();
-      if (!trimmed) continue;
-      try {
-        const parsed = RadarEventRecord.safeParse(JSON.parse(trimmed));
-        if (!parsed.success) continue;
-        if (options.agentId && parsed.data.agentId !== options.agentId) continue;
-        events.push(parsed.data);
-      } catch {
-        /* Ignore malformed trailing/corrupted lines cleanly. */
+      const parsed = parseRadarLedgerLine(line);
+      if (!parsed) continue;
+      if (parsed.kind === "alerts") {
+        for (const alert of parsed.alerts) {
+          if (!matchesAlert(alert)) continue;
+          alerts.push(alert);
+          v2AlertsForProjection.push(alert);
+        }
+      } else if (parsed.kind === "override") {
+        if (!includeOverrides) continue;
+        const ovr = parsed.override;
+        if (options.agentId && ovr.targetAgentId !== options.agentId) continue;
+        if (options.gate && ovr.gate !== options.gate) continue;
+        if (
+          normalizedRuleFilter &&
+          !ovr.overriddenRuleIds.some((id) => normalizeRadarRuleId(id) === normalizedRuleFilter)
+        ) {
+          continue;
+        }
+        overrides.push(ovr);
+      } else if (parsed.kind === "legacy_v1") {
+        for (const alert of parsed.alerts) {
+          if (matchesAlert(alert)) alerts.push(alert);
+        }
+        if (
+          (!options.agentId || parsed.event.agentId === options.agentId) &&
+          (!options.gate || parsed.event.gate === options.gate)
+        ) {
+          legacyEvents.push(parsed.event);
+        }
       }
     }
+
+    const events = [...legacyEvents, ...projectV2AlertsToEvents(v2AlertsForProjection)].sort((a, b) =>
+      a.at.localeCompare(b.at),
+    );
     const limit = options.limit ?? 200;
-    return events.slice(-limit);
+    return {
+      alerts: alerts.slice(-limit),
+      overrides: overrides.slice(-limit),
+      events: events.slice(-limit),
+    };
+  }
+
+  /** Read flat v2 `radar_alert` lines (including expanded legacy v1 alerts) for MCP `get_radar_alerts` & gates. */
+  async readAlerts(
+    roomId: string,
+    options: Omit<ReadRadarLedgerOptions, "includeOverrides"> = {},
+  ): Promise<RadarAlertLineRecord[]> {
+    const ledger = await this.readLedger(roomId, { ...options, includeOverrides: false });
+    return ledger.alerts;
+  }
+
+  /** Read persisted radar events for a room (backwards-compatible projection of v1 + v2 ledger lines). */
+  async readEvents(
+    roomId: string,
+    options: { agentId?: string; limit?: number } = {},
+  ): Promise<RadarEvent[]> {
+    const ledger = await this.readLedger(roomId, {
+      agentId: options.agentId,
+      limit: options.limit,
+      includeOverrides: false,
+    });
+    return ledger.events;
   }
 
   /** Gate 1 (`brief`): evaluate turn 1 brief of non-root workers (`lead`, `peer`, `lens`). */
@@ -832,6 +1123,10 @@ export class RadarEngine {
         snapshot,
         rules,
         paseo: input.paseo ?? null,
+        layer0Overrides: {
+          compactions: member.compactions?.count ?? 0,
+          effortBelowFloor: Boolean(effortSignal),
+        },
       });
     });
   }
@@ -886,6 +1181,14 @@ export class RadarEngine {
         snapshot,
         rules,
         paseo: paseo ?? null,
+        layer0Overrides: {
+          consecutiveFailures: event.consecutiveFailures,
+          sameFailureStreak: event.sameFailureStreak,
+          modifiedFilesCount: event.modifiedFiles?.length,
+          silenceMs: event.silenceMs,
+          compactions: member.compactions?.count ?? 0,
+          effortBelowFloor: Boolean(effortSignal),
+        },
       });
     });
   }
@@ -964,31 +1267,41 @@ export class RadarEngine {
         snapshot,
         rules,
         paseo: input.paseo ?? null,
+        layer0Overrides: {
+          compactions: member.compactions?.count ?? 0,
+          effortBelowFloor: Boolean(effortSignal),
+        },
       });
     });
   }
 
   /**
-   * Gate 4 (`accept` Soft Gate — v0.3.2):
-   * Surfaces active Radar FAIL / WARN / UNVERIFIED_RISK findings in `memberAcceptCheck` and `memberDisposition`,
-   * emits deduplicated `alliance-alert` card to room root coordinator (`director` / `hq`) on FAIL,
-   * logs the evaluation in `radar/events.jsonl`, and NEVER hard-blocks `accept`.
+   * Gate 4 (`accept` Conditional Hard Gate — v0.4.0):
+   * - Critical rules (`dropped_objection_or_risk`, `unsafe_state_mutation_or_blast_radius` /
+   *   `unsafe_state_mutation`, `test_or_contract_hollowing`, `evidence_lacks_support`) with
+   *   evidence-bound `FAIL` HARD BLOCK `accept` (surfaced in `criticalBlockers[]`, `ok: false`).
+   * - Non-critical `FAIL`/`WARN` (and critical `WARN`) stay Soft Gate (`warnings[]` + passive card on FAIL).
+   * - Unbacked `WARN`/`FAIL` verdicts are auto-discarded before gating (`discardedCount`).
    */
-  async evaluateAcceptSoftGate(input: {
+  async evaluateAcceptGate(input: {
     agentId: string;
     checkout?: string;
     candidate?: string;
     paseo?: PaseoApi | null;
     gitDiffOverride?: string | null;
-  }): Promise<RadarSoftGateResultRecord> {
-    const cleanResult: RadarSoftGateResultRecord = {
+    dryRun?: boolean;
+  }): Promise<RadarAcceptGateResultRecord> {
+    const cleanResult: RadarAcceptGateResultRecord = {
       ok: true,
       blocked: false,
+      criticalBlockers: [],
+      criticalRuleIds: [],
       warnings: [],
       failCount: 0,
       warnCount: 0,
-      unverifiedCount: 0,
+      discardedCount: 0,
       alertKey: null,
+      headSha: null,
     };
     if (this.closed) return cleanResult;
 
@@ -999,23 +1312,30 @@ export class RadarEngine {
 
     const checkout = input.checkout ?? member.cwd ?? room.cwd;
     const headSha = await readGitHeadSha(checkout);
-    const existingEvents = await this.readEvents(room.id, { agentId: member.id, limit: 100 });
+    const existingAlerts = await this.readAlerts(room.id, { agentId: member.id, limit: 200 });
 
-    // Pick the latest relevant event per gate (matching current headSha or non-SHA-bound gates).
-    const latestByGate = new Map<RadarGateName, RadarEvent>();
-    for (const event of existingEvents) {
-      if (event.gate === "accept") continue;
-      if (headSha && event.headSha && event.headSha !== headSha) continue;
-      latestByGate.set(event.gate, event);
-    }
+    // Collect active alerts relevant to current candidate SHA / turn (skip stale prior-turn alerts).
+    const relevantAlerts = existingAlerts.filter((alert) => {
+      if (alert.gate === "accept") return false;
+      if (headSha && alert.headSha && alert.headSha !== headSha) return false;
+      if (
+        (alert.gate === "handback" || alert.gate === "scan" || alert.gate === "brief") &&
+        member.lastTurnId &&
+        alert.turnId &&
+        alert.turnId !== member.lastTurnId
+      ) {
+        return false;
+      }
+      return true;
+    });
 
-    // Run fast 0-token Layer 1 checks on current state/diff if no handback/diff evaluation exists for this headSha.
+    // Run fast 0-token Layer 1 checks on current state/diff if no handback/diff alert exists for this headSha.
     const freshSignals: RadarLayer1SignalRecord[] = [];
     const effortSignal = detectEffortFloorSignal(member);
     if (effortSignal) freshSignals.push(effortSignal);
     freshSignals.push(...(await detectOwnershipContentionSignals(this.store, member)));
 
-    const hasDiffScan = latestByGate.has("handback") || latestByGate.has("diff");
+    const hasDiffScan = relevantAlerts.some((a) => a.gate === "handback" || a.gate === "diff");
     const diffForScan =
       input.gitDiffOverride !== undefined
         ? input.gitDiffOverride
@@ -1027,50 +1347,73 @@ export class RadarEngine {
     }
 
     const activeVerdicts = new Map<string, { gate: RadarGateName; verdict: RadarCheckVerdictRecord }>();
-    for (const [gate, event] of latestByGate) {
-      for (const verdict of event.verdicts) {
-        if (verdict.status === "PASS") continue;
-        const prev = activeVerdicts.get(verdict.checkId);
-        if (!prev || VERDICT_RANK[verdict.status] >= VERDICT_RANK[prev.verdict.status]) {
-          activeVerdicts.set(verdict.checkId, { gate, verdict });
-        }
+    for (const alert of relevantAlerts) {
+      const ruleId = normalizeRadarRuleId(alert.ruleId);
+      const verdict: RadarCheckVerdictRecord = {
+        checkId: ruleId,
+        suite: alert.suite,
+        status: alert.severity,
+        urgency: alert.urgency,
+        evidence: alert.evidence,
+        recommendation: alert.recommendation,
+        source: alert.source,
+      };
+      const prev = activeVerdicts.get(ruleId);
+      if (!prev || VERDICT_RANK[verdict.status] >= VERDICT_RANK[prev.verdict.status]) {
+        activeVerdicts.set(ruleId, { gate: alert.gate, verdict });
       }
     }
-    for (const verdict of mergeRadarVerdicts(freshSignals, [])) {
+    const freshMerged = mergeRadarVerdicts(freshSignals, []);
+    for (const verdict of freshMerged.verdicts) {
       if (verdict.status === "PASS") continue;
-      const prev = activeVerdicts.get(verdict.checkId);
+      const ruleId = normalizeRadarRuleId(verdict.checkId);
+      const prev = activeVerdicts.get(ruleId);
       if (!prev || VERDICT_RANK[verdict.status] >= VERDICT_RANK[prev.verdict.status]) {
-        activeVerdicts.set(verdict.checkId, { gate: "accept", verdict });
+        activeVerdicts.set(ruleId, { gate: "accept", verdict: { ...verdict, checkId: ruleId } });
       }
     }
 
-    const collectedVerdicts = enforceEvidenceBoundVerdicts(
-      [...activeVerdicts.values()].map((entry) => entry.verdict),
-    );
+    const filtered = filterEvidenceBoundVerdicts([...activeVerdicts.values()].map((entry) => entry.verdict));
+    const collectedVerdicts = filtered.verdicts;
+    const keptById = new Map(collectedVerdicts.map((v) => [v.checkId, v]));
     const escalation = evaluateSignalOnlyEscalation(collectedVerdicts);
 
-    const warnings = [...activeVerdicts.values()].map(({ gate, verdict }) => {
-      const enforced = collectedVerdicts.find((item) => item.checkId === verdict.checkId) ?? verdict;
+    const criticalBlockers: string[] = [];
+    const criticalRuleIds: string[] = [];
+    const warnings: string[] = [];
+    for (const [ruleId, { gate }] of activeVerdicts) {
+      const enforced = keptById.get(ruleId);
+      if (!enforced) continue;
       const ev = enforced.evidence ? ` — ${enforced.evidence}` : "";
       const rec = enforced.recommendation ? ` (${enforced.recommendation})` : "";
-      return `[Radar ${enforced.status} · ${gate} · ${enforced.checkId}]${ev}${rec}`;
-    });
+      if (enforced.status === "FAIL" && isCriticalHardBlockRule(ruleId)) {
+        criticalRuleIds.push(ruleId);
+        criticalBlockers.push(
+          `[Radar HARD BLOCK · ${gate} · ${ruleId}]${ev}${rec} — Pass --override-radar "<technical justification >=16 chars>" as Director/HQ/Human to override.`,
+        );
+      } else {
+        warnings.push(`[Radar ${enforced.status} · ${gate} · ${ruleId}]${ev}${rec}`);
+      }
+    }
 
     const failCount = collectedVerdicts.filter((v) => v.status === "FAIL").length;
     const warnCount = collectedVerdicts.filter((v) => v.status === "WARN").length;
-    const unverifiedCount = collectedVerdicts.filter((v) => v.status === "UNVERIFIED_RISK").length;
+    const discardedCount = freshMerged.discardedCount + filtered.discardedCount;
+    const blocked = criticalBlockers.length > 0;
 
     let alertKey: string | null = null;
-    if (escalation.emitAlertCard) {
+    if (!input.dryRun && escalation.emitAlertCard) {
       alertKey = `radar:accept:${member.id}:${headSha ?? member.lastTurnId ?? "current"}`;
-      const detail = warnings.slice(0, 4).join(" | ").slice(0, 600);
+      const detail = [...criticalBlockers, ...warnings].slice(0, 4).join(" | ").slice(0, 600);
       await this.emitCoordinatorAlertCard(
         room,
         member,
         {
           key: alertKey,
           kind: "scope-drift",
-          title: `Radar FAIL (accept · ${member.role})`,
+          title: blocked
+            ? `Radar HARD BLOCK (accept · ${member.role})`
+            : `Radar FAIL (accept · ${member.role})`,
           detail: redact(detail),
           since: this.now(),
         },
@@ -1078,43 +1421,88 @@ export class RadarEngine {
       );
     }
 
-    // Record accept-gate evaluation in JSONL ledger.
-    const acceptEvent: RadarEvent = {
-      version: 1,
-      id: `radar-${randomUUID().slice(0, 12)}`,
-      at: new Date(this.now()).toISOString(),
-      dedupeKey: `accept:${member.id}:${headSha ?? input.candidate ?? "none"}`,
-      gate: "accept",
-      roomId: room.id,
-      agentId: member.id,
-      role: member.role,
-      turnId: member.lastTurnId ?? null,
-      headSha,
-      overallStatus: escalation.overallStatus,
-      maxUrgency: escalation.maxUrgency,
-      judgeMode: "layer1-only",
-      judgeModel: null,
-      judgeError: null,
-      escalated: escalation.escalate,
-      alertKey,
-      summary:
-        warnings.length > 0
-          ? `Soft accept gate surfaced ${failCount} FAIL, ${warnCount} WARN, ${unverifiedCount} UNVERIFIED_RISK finding(s).`
-          : "",
-      layer1Signals: freshSignals,
-      verdicts: collectedVerdicts,
-    };
-    await this.appendLedger(room, acceptEvent);
+    // Append ONLY freshly discovered evidence-bound `accept`-gate WARN/FAIL alerts (skipped on dryRun, zero PASS noise).
+    if (!input.dryRun) {
+      const timestamp = new Date(this.now()).toISOString();
+      const freshAcceptAlerts: RadarAlertLineRecord[] = [];
+      for (const [ruleId, entry] of activeVerdicts) {
+        if (entry.gate !== "accept") continue;
+        const verdict = keptById.get(ruleId);
+        if (!verdict || (verdict.status !== "WARN" && verdict.status !== "FAIL")) continue;
+        freshAcceptAlerts.push(
+          this.buildAlertLine({
+            room,
+            member,
+            gate: "accept",
+            verdict,
+            turnId: member.lastTurnId ?? null,
+            headSha,
+            alertKey,
+            dedupeKey: `accept:${member.id}:${headSha ?? input.candidate ?? "none"}:${ruleId}`,
+            timestamp,
+          }),
+        );
+      }
+      if (freshAcceptAlerts.length > 0) {
+        await this.appendLedgerLines(room, freshAcceptAlerts);
+      }
+    }
 
     return {
-      ok: true,
-      blocked: false,
+      ok: !blocked,
+      blocked,
+      criticalBlockers,
+      criticalRuleIds,
       warnings,
       failCount,
       warnCount,
-      unverifiedCount,
+      discardedCount,
       alertKey,
+      headSha,
     };
+  }
+
+  /** Append an immutable `radar_override` audit line to `rooms/<id>/radar/events.jsonl`. */
+  async recordOverride(input: {
+    roomId: string;
+    targetAgentId: string;
+    actorId: string | null;
+    actorRole: "human" | "director" | "hq";
+    candidateSha: string | null;
+    overriddenRuleIds: readonly string[];
+    justification: string;
+  }): Promise<RadarOverrideLineRecord | null> {
+    const room = this.safeRoom(input.roomId);
+    if (!room) return null;
+    const line = RadarOverrideLine.parse({
+      version: 2,
+      kind: "radar_override",
+      eventId: `radar-ovr-${randomUUID().slice(0, 12)}`,
+      timestamp: new Date(this.now()).toISOString(),
+      roomId: room.id,
+      targetAgentId: input.targetAgentId,
+      gate: "accept",
+      actorId: input.actorId,
+      actorRole: input.actorRole,
+      candidateSha: input.candidateSha,
+      overriddenRuleIds: [...new Set(input.overriddenRuleIds.map(normalizeRadarRuleId))],
+      justification: redact(input.justification.trim()),
+    });
+    await this.appendLedgerLines(room, [line]);
+    return line;
+  }
+
+  /** Alias for `recordOverride` matching Slice B naming. */
+  async recordRadarOverride(input: {
+    roomId: string;
+    targetAgentId: string;
+    actorId: string | null;
+    actorRole: "human" | "director" | "hq";
+    candidateSha: string | null;
+    overriddenRuleIds: readonly string[];
+    justification: string;
+  }): Promise<RadarOverrideLineRecord | null> {
+    return this.recordOverride(input);
   }
 
   /** Wait for all in-flight evaluations and ledger writes to settle without closing the engine. */
@@ -1175,7 +1563,23 @@ export class RadarEngine {
     snapshot: RadarSnapshotRecord;
     rules: ReturnType<typeof rulesForGate>;
     paseo: PaseoApi | null;
+    layer0Overrides?: Layer0ContextOverrides;
   }): Promise<RadarEvent> {
+    const observerCreds = await readObserverRuntimeCredentials(this.home).catch(() => null);
+    const system1Cfg = observerCreds?.config.system1;
+    const useTwoStage = Boolean(
+      observerCreds && system1Cfg?.enabled && system1Cfg.endpoint.trim() && system1Cfg.model.trim(),
+    );
+
+    if (useTwoStage && observerCreds && system1Cfg) {
+      return this.executeTwoStageAndRecord({
+        ...input,
+        system1Cfg,
+        system2Cfg: observerCreds.config.system2,
+        apiKey: observerCreds.apiKey,
+      });
+    }
+
     const judgeOutcome = await runRadarJudge({
       home: this.home,
       root: this.root,
@@ -1186,7 +1590,9 @@ export class RadarEngine {
       timeoutMs: this.judgeTimeoutMs,
     });
 
-    const verdicts = mergeRadarVerdicts(input.snapshot.layer1Signals, judgeOutcome.verdicts);
+    const merged = mergeRadarVerdicts(input.snapshot.layer1Signals, judgeOutcome.verdicts);
+    const verdicts = merged.verdicts;
+    const discardedCount = judgeOutcome.discardedCount + merged.discardedCount;
     const escalation = evaluateSignalOnlyEscalation(verdicts);
 
     let alertKey: string | null = null;
@@ -1220,10 +1626,11 @@ export class RadarEngine {
               .join(", "),
         );
 
+    const timestamp = new Date(this.now()).toISOString();
     const event: RadarEvent = {
       version: 1,
       id: `radar-${randomUUID().slice(0, 12)}`,
-      at: new Date(this.now()).toISOString(),
+      at: timestamp,
       dedupeKey: input.dedupeKey,
       gate: input.snapshot.gate,
       roomId: input.room.id,
@@ -1241,17 +1648,555 @@ export class RadarEngine {
       summary,
       layer1Signals: input.snapshot.layer1Signals,
       verdicts,
+      discardedCount,
     };
 
-    await this.appendLedger(input.room, event);
+    const alertLines = this.buildAlertLines({
+      room: input.room,
+      member: input.member,
+      gate: input.snapshot.gate,
+      verdicts,
+      turnId: input.snapshot.turnId,
+      headSha: input.snapshot.headSha,
+      alertKey,
+      dedupeKey: input.dedupeKey,
+      timestamp,
+    });
+    if (alertLines.length > 0) {
+      await this.appendLedgerLines(input.room, alertLines);
+    }
     return event;
   }
 
   /**
-   * Append one redacted JSONL event record atomically with owner-only permissions (0700 dir / 0600 file).
+   * Two-Stage Observer Pipeline (v0.4.0):
+   * Layer 0 (0-token precomputed numeric facts)
+   *   -> System 1 (Decision Model `/v1/decisions` or Jev native, numeric probabilities ONLY)
+   *   -> System 2 (Strong Reasoning Verifier: Opus / Neon at `high`+ effort, extracts primary evidence & filters FPs)
+   *   -> Flat v2 JSONL alerts + Passive `alliance-alert` Card (ZERO prompt injection anywhere).
    */
-  private async appendLedger(room: RoomRecord, event: RadarEvent): Promise<void> {
-    if (this.store.readOnly) return;
+  private async executeTwoStageAndRecord(input: {
+    dedupeKey: string;
+    room: RoomRecord;
+    member: MemberRecord;
+    snapshot: RadarSnapshotRecord;
+    rules: ReturnType<typeof rulesForGate>;
+    paseo: PaseoApi | null;
+    layer0Overrides?: Layer0ContextOverrides;
+    system1Cfg: NonNullable<Awaited<ReturnType<typeof readObserverRuntimeCredentials>>>["config"]["system1"];
+    system2Cfg: NonNullable<Awaited<ReturnType<typeof readObserverRuntimeCredentials>>>["config"]["system2"];
+    apiKey: string | null;
+  }): Promise<RadarEvent> {
+    const scrub = (text: string) => redactObserverSecret(text, input.apiKey);
+    const layer0Facts = computeLayer0Facts(input.snapshot, input.layer0Overrides);
+    const questions = buildDecisionQuestions(input.rules);
+    const state = buildDecisionInput(input.snapshot, layer0Facts, { secret: input.apiKey });
+
+    let batch: DecisionBatchResult | null = null;
+    let system1Error: string | null = null;
+    try {
+      batch = await runDecisionModelBatch({
+        config: input.system1Cfg,
+        apiKey: input.apiKey,
+        state,
+        questions,
+        fetchFn: this.decisionFetch ?? undefined,
+        now: this.now,
+      });
+    } catch (error) {
+      system1Error = scrub(error instanceof Error ? error.message : String(error));
+    }
+
+    const system1Summary: RadarSystem1Summary = batch
+      ? {
+          adapter: batch.adapter,
+          model: batch.model,
+          latencyMs: batch.latencyMs,
+          decision: batch.decision,
+          urgencyScore: batch.urgencyScore,
+          flaggedCheckIds: batch.flaggedChecks.map((c) => c.checkId),
+          checks: batch.checks.map((c) => ({
+            checkId: c.checkId,
+            kind: c.kind,
+            probability: c.probability,
+            ...(c.selectedOption !== null ? { selectedOption: c.selectedOption } : {}),
+            ...(c.score !== null ? { score: c.score } : {}),
+            flagged: c.flagged,
+            ...(c.refused ? { refused: true } : {}),
+          })),
+          error: null,
+        }
+      : {
+          adapter: input.system1Cfg.adapter,
+          model: input.system1Cfg.model,
+          latencyMs: 0,
+          decision: "DEGRADED",
+          urgencyScore: null,
+          flaggedCheckIds: [],
+          checks: [],
+          error: system1Error,
+        };
+
+    const layer1DeterministicFails = input.snapshot.layer1Signals.filter((sig) => sig.status === "FAIL");
+
+    // System 1 degraded -> preserve evidence-bound deterministic Layer-1 signals cleanly without crashing hooks.
+    if (!batch) {
+      const merged = mergeRadarVerdicts(input.snapshot.layer1Signals, []);
+      const verdicts = merged.verdicts;
+      const escalation = evaluateSignalOnlyEscalation(verdicts);
+      let alertKey: string | null = null;
+      if (escalation.emitAlertCard) {
+        alertKey = `radar:${input.snapshot.gate}:${input.member.id}:${input.snapshot.turnId ?? input.snapshot.headSha ?? "none"}`;
+        const failLines = escalation.failVerdicts
+          .slice(0, 4)
+          .map((v) => `[${v.checkId}] ${v.evidence}${v.recommendation ? ` -> ${v.recommendation}` : ""}`)
+          .join(" | ");
+        await this.emitCoordinatorAlertCard(
+          input.room,
+          input.member,
+          {
+            key: alertKey,
+            kind: "scope-drift",
+            title: `Radar FAIL (${input.snapshot.gate} · ${input.member.role})`,
+            detail: scrub(failLines).slice(0, 600),
+            since: this.now(),
+          },
+          input.paseo,
+        );
+      }
+      const timestamp = new Date(this.now()).toISOString();
+      const degradedEvent: RadarEvent = {
+        version: 1,
+        id: `radar-${randomUUID().slice(0, 12)}`,
+        at: timestamp,
+        dedupeKey: input.dedupeKey,
+        gate: input.snapshot.gate,
+        roomId: input.room.id,
+        agentId: input.member.id,
+        role: input.member.role,
+        turnId: input.snapshot.turnId,
+        headSha: input.snapshot.headSha,
+        overallStatus: escalation.overallStatus,
+        maxUrgency: escalation.maxUrgency,
+        judgeMode: "degraded",
+        judgeModel: `${input.system1Cfg.adapter}/${input.system1Cfg.model}`,
+        judgeError: system1Error,
+        escalated: escalation.escalate,
+        alertKey,
+        summary: escalation.silent ? "" : scrub(`System 1 degraded: ${system1Error ?? "unknown error"}`),
+        layer1Signals: input.snapshot.layer1Signals,
+        verdicts,
+        discardedCount: merged.discardedCount,
+        system1: system1Summary,
+        system2: {
+          mode: input.system2Cfg.mode,
+          invoked: false,
+          model: null,
+          effort: null,
+          confirmedFails: escalation.failVerdicts.length,
+          dismissedFalsePositives: [],
+          turnInjectedTo: null,
+          error: null,
+        },
+      };
+      const alertLines = this.buildAlertLines({
+        room: input.room,
+        member: input.member,
+        gate: input.snapshot.gate,
+        verdicts,
+        turnId: input.snapshot.turnId,
+        headSha: input.snapshot.headSha,
+        alertKey,
+        dedupeKey: input.dedupeKey,
+        timestamp,
+        secret: input.apiKey,
+      });
+      if (alertLines.length > 0) {
+        await this.appendLedgerLines(input.room, alertLines);
+      }
+      return degradedEvent;
+    }
+
+    // Fast path 1: System 1 clean PASS (and no deterministic Layer-1 FAIL) -> 0 System 2 calls, 0 ledger lines, 0 cards, 0 turns!
+    if (batch.decision === "PASS" && layer1DeterministicFails.length === 0) {
+      return {
+        version: 1,
+        id: `radar-${randomUUID().slice(0, 12)}`,
+        at: new Date(this.now()).toISOString(),
+        dedupeKey: input.dedupeKey,
+        gate: input.snapshot.gate,
+        roomId: input.room.id,
+        agentId: input.member.id,
+        role: input.member.role,
+        turnId: input.snapshot.turnId,
+        headSha: input.snapshot.headSha,
+        overallStatus: "PASS",
+        maxUrgency: 0,
+        judgeMode: "system1-pass",
+        judgeModel: `${batch.adapter}/${batch.model}`,
+        judgeError: null,
+        escalated: false,
+        alertKey: null,
+        summary: "",
+        layer1Signals: input.snapshot.layer1Signals,
+        verdicts: [],
+        discardedCount: 0,
+        system1: system1Summary,
+        system2: {
+          mode: input.system2Cfg.mode,
+          invoked: false,
+          model: null,
+          effort: null,
+          confirmedFails: 0,
+          dismissedFalsePositives: [],
+          turnInjectedTo: null,
+          error: null,
+        },
+      };
+    }
+
+    // Fast path 2: System 1 WARN (below escalateProbability, no Layer-1 FAIL) -> pure internal telemetry ONLY!
+    // Strict Demon Invariant #1: System 1 numeric probabilities NEVER emit unbacked WARN/FAIL alerts.
+    if (batch.decision === "WARN" && layer1DeterministicFails.length === 0) {
+      return {
+        version: 1,
+        id: `radar-${randomUUID().slice(0, 12)}`,
+        at: new Date(this.now()).toISOString(),
+        dedupeKey: input.dedupeKey,
+        gate: input.snapshot.gate,
+        roomId: input.room.id,
+        agentId: input.member.id,
+        role: input.member.role,
+        turnId: input.snapshot.turnId,
+        headSha: input.snapshot.headSha,
+        overallStatus: "PASS",
+        maxUrgency: 0,
+        judgeMode: "system1-warn",
+        judgeModel: `${batch.adapter}/${batch.model}`,
+        judgeError: null,
+        escalated: false,
+        alertKey: null,
+        summary: "",
+        layer1Signals: input.snapshot.layer1Signals,
+        verdicts: [],
+        discardedCount: 0,
+        system1: system1Summary,
+        system2: {
+          mode: input.system2Cfg.mode,
+          invoked: false,
+          model: null,
+          effort: null,
+          confirmedFails: 0,
+          dismissedFalsePositives: [],
+          turnInjectedTo: null,
+          error: null,
+        },
+      };
+    }
+
+    // System 2 mode === "off" -> System 1 probabilities stay internal telemetry only (never synthesized into WARN/FAIL!);
+    // concrete evidence-bound Layer-1 signals are preserved with escalated=false, 0 cards, 0 turns.
+    if (input.system2Cfg.mode === "off") {
+      const merged = mergeRadarVerdicts(input.snapshot.layer1Signals, []);
+      const escalation = evaluateSignalOnlyEscalation(merged.verdicts);
+      const discardedCount = batch.flaggedChecks.length + merged.discardedCount;
+      const timestamp = new Date(this.now()).toISOString();
+      const offEvent: RadarEvent = {
+        version: 1,
+        id: `radar-${randomUUID().slice(0, 12)}`,
+        at: timestamp,
+        dedupeKey: input.dedupeKey,
+        gate: input.snapshot.gate,
+        roomId: input.room.id,
+        agentId: input.member.id,
+        role: input.member.role,
+        turnId: input.snapshot.turnId,
+        headSha: input.snapshot.headSha,
+        overallStatus: escalation.overallStatus,
+        maxUrgency: escalation.maxUrgency,
+        judgeMode: "system1-warn",
+        judgeModel: `${batch.adapter}/${batch.model}`,
+        judgeError: null,
+        escalated: false,
+        alertKey: null,
+        summary:
+          merged.verdicts.length > 0
+            ? scrub(
+                merged.verdicts
+                  .slice(0, 3)
+                  .map((v) => `${v.checkId}:${v.status}`)
+                  .join(", "),
+              )
+            : "",
+        layer1Signals: input.snapshot.layer1Signals,
+        verdicts: merged.verdicts,
+        discardedCount,
+        system1: system1Summary,
+        system2: {
+          mode: "off",
+          invoked: false,
+          model: null,
+          effort: null,
+          confirmedFails: 0,
+          dismissedFalsePositives: [],
+          turnInjectedTo: null,
+          error: null,
+        },
+      };
+      const alertLines = this.buildAlertLines({
+        room: input.room,
+        member: input.member,
+        gate: input.snapshot.gate,
+        verdicts: merged.verdicts,
+        turnId: input.snapshot.turnId,
+        headSha: input.snapshot.headSha,
+        alertKey: null,
+        dedupeKey: input.dedupeKey,
+        timestamp,
+        secret: input.apiKey,
+      });
+      if (alertLines.length > 0) {
+        await this.appendLedgerLines(input.room, alertLines);
+      }
+      return offEvent;
+    }
+
+    // Build combined flagged candidates for System 2 (System 1 flagged + any concrete Layer-1 FAIL checkIds).
+    const flaggedForSystem2: DecisionCheckEvaluation[] = [...batch.flaggedChecks];
+    const flaggedSet = new Set(flaggedForSystem2.map((c) => c.checkId));
+    for (const sig of layer1DeterministicFails) {
+      if (!flaggedSet.has(sig.checkId)) {
+        flaggedSet.add(sig.checkId);
+        flaggedForSystem2.push({
+          checkId: sig.checkId,
+          suite: sig.suite,
+          kind: "predicate",
+          probability: 1,
+          selectedOption: null,
+          score: null,
+          tier: "escalate",
+          flagged: true,
+          refused: false,
+        });
+      }
+    }
+
+    // Stage 2: Strong Reasoning Verifier (Opus / Neon at `high`+ effort) filters FPs & extracts primary evidence.
+    const sys2 = await runSystem2Verifier({
+      home: this.home,
+      root: this.root,
+      manifest: this.manifest,
+      snapshot: input.snapshot,
+      allRules: input.rules,
+      flaggedChecks: flaggedForSystem2,
+      warnChecks: batch.warnChecks,
+      urgencyScore: batch.urgencyScore,
+      layer0Facts,
+      system2Config: input.system2Cfg,
+      runner: this.system2Runner,
+      timeoutMs: this.system2TimeoutMs ?? this.judgeTimeoutMs,
+      secret: input.apiKey,
+    });
+
+    const merged = mergeRadarVerdicts(input.snapshot.layer1Signals, sys2.verdicts, {
+      dismissedFalsePositives: sys2.dismissedFalsePositives,
+    });
+    const verdicts = merged.verdicts;
+    const sys2DegradedDiscarded =
+      sys2.mode === "degraded" && sys2.verdicts.length === 0 ? batch.flaggedChecks.length : 0;
+    const discardedCount = sys2.discardedCount + merged.discardedCount + sys2DegradedDiscarded;
+    const escalation = evaluateSignalOnlyEscalation(verdicts);
+
+    let alertKey: string | null = null;
+    if (escalation.emitAlertCard) {
+      alertKey = `radar:${input.snapshot.gate}:${input.member.id}:${input.snapshot.turnId ?? input.snapshot.headSha ?? "none"}`;
+      const failLines = escalation.failVerdicts
+        .slice(0, 4)
+        .map((v) => `[${v.checkId}] ${v.evidence}${v.recommendation ? ` -> ${v.recommendation}` : ""}`)
+        .join(" | ");
+      await this.emitCoordinatorAlertCard(
+        input.room,
+        input.member,
+        {
+          key: alertKey,
+          kind: "scope-drift",
+          title: `Radar FAIL (${input.snapshot.gate} · ${input.member.role})`,
+          detail: scrub(failLines).slice(0, 600),
+          since: this.now(),
+        },
+        input.paseo,
+      );
+    }
+
+    // Strict Demon Invariant #2 (`signal_only_escalation`): ZERO prompt/turn injection anywhere.
+    const system2Summary: RadarSystem2Summary = {
+      mode: input.system2Cfg.mode,
+      invoked: sys2.invoked,
+      model: sys2.model,
+      effort: sys2.effort,
+      confirmedFails: escalation.failVerdicts.length,
+      dismissedFalsePositives: sys2.dismissedFalsePositives,
+      turnInjectedTo: null,
+      error: sys2.error,
+    };
+
+    const summary = escalation.silent
+      ? ""
+      : scrub(
+          sys2.summary ||
+            escalation.actionableVerdicts
+              .slice(0, 3)
+              .map((v) => `${v.checkId}:${v.status}`)
+              .join(", "),
+        );
+
+    const timestamp = new Date(this.now()).toISOString();
+    const event: RadarEvent = {
+      version: 1,
+      id: `radar-${randomUUID().slice(0, 12)}`,
+      at: timestamp,
+      dedupeKey: input.dedupeKey,
+      gate: input.snapshot.gate,
+      roomId: input.room.id,
+      agentId: input.member.id,
+      role: input.member.role,
+      turnId: input.snapshot.turnId,
+      headSha: input.snapshot.headSha,
+      overallStatus: escalation.overallStatus,
+      maxUrgency: escalation.maxUrgency,
+      judgeMode: sys2.mode,
+      judgeModel: sys2.model ?? `${batch.adapter}/${batch.model}`,
+      judgeError: sys2.error,
+      escalated: escalation.escalate,
+      alertKey,
+      summary,
+      layer1Signals: input.snapshot.layer1Signals,
+      verdicts,
+      discardedCount,
+      system1: system1Summary,
+      system2: system2Summary,
+    };
+
+    const alertLines = this.buildAlertLines({
+      room: input.room,
+      member: input.member,
+      gate: input.snapshot.gate,
+      verdicts,
+      turnId: input.snapshot.turnId,
+      headSha: input.snapshot.headSha,
+      alertKey,
+      dedupeKey: input.dedupeKey,
+      timestamp,
+      secret: input.apiKey,
+    });
+    if (alertLines.length > 0) {
+      await this.appendLedgerLines(input.room, alertLines);
+    }
+    return event;
+  }
+
+  private resolveCoordinators(room: RoomRecord, member: MemberRecord): MemberRecord[] {
+    const roomCoordinators = this.store
+      .members(room.id)
+      .filter((candidate) => !candidate.archivedAt && isDirectorRole(candidate.role));
+    if (roomCoordinators.length > 0) return roomCoordinators;
+
+    const chain = new Set(decisionChain(this.store, member.id));
+    const allCoordinators = this.store
+      .members()
+      .filter((candidate) => !candidate.archivedAt && isDirectorRole(candidate.role));
+    const chainCoordinators = allCoordinators.filter((candidate) => chain.has(candidate.id));
+    if (chainCoordinators.length > 0) return chainCoordinators;
+    const globalDirectors = allCoordinators.filter((candidate) => candidate.role === "director");
+    return globalDirectors.length > 0 ? globalDirectors : allCoordinators;
+  }
+
+  private buildAlertLine(input: {
+    room: RoomRecord;
+    member: MemberRecord;
+    gate: RadarGateName;
+    verdict: RadarCheckVerdictRecord;
+    turnId: string | null;
+    headSha: string | null;
+    alertKey: string | null;
+    dedupeKey: string;
+    timestamp?: string;
+    secret?: string | null;
+  }): RadarAlertLineRecord {
+    const scrub = (text: string) => redactObserverSecret(text, input.secret);
+    const ruleId = normalizeRadarRuleId(input.verdict.checkId);
+    const severity = input.verdict.status === "FAIL" ? "FAIL" : "WARN";
+    const source =
+      input.verdict.source === "layer1" ||
+      input.verdict.source === "layer2" ||
+      input.verdict.source === "system2"
+        ? input.verdict.source
+        : "layer2";
+    return RadarAlertLine.parse({
+      version: 2,
+      kind: "radar_alert",
+      eventId: `radar-${randomUUID().slice(0, 12)}`,
+      timestamp: input.timestamp ?? new Date(this.now()).toISOString(),
+      roomId: input.room.id,
+      targetAgentId: input.member.id,
+      targetRole: input.member.role,
+      gate: input.gate,
+      suite: RADAR_RULE_BY_ID.get(ruleId)?.suite ?? input.verdict.suite,
+      ruleId,
+      severity,
+      critical: severity === "FAIL" && isCriticalHardBlockRule(ruleId),
+      urgency: input.verdict.urgency,
+      evidence: scrub(input.verdict.evidence.trim()),
+      recommendation: scrub(input.verdict.recommendation.trim()).slice(0, 400),
+      source,
+      turnId: input.turnId,
+      headSha: input.headSha,
+      alertKey: input.alertKey,
+      dedupeKey: input.dedupeKey,
+    });
+  }
+
+  private buildAlertLines(input: {
+    room: RoomRecord;
+    member: MemberRecord;
+    gate: RadarGateName;
+    verdicts: readonly RadarCheckVerdictRecord[];
+    turnId: string | null;
+    headSha: string | null;
+    alertKey: string | null;
+    dedupeKey: string;
+    timestamp: string;
+    secret?: string | null;
+  }): RadarAlertLineRecord[] {
+    const lines: RadarAlertLineRecord[] = [];
+    for (const verdict of input.verdicts) {
+      if (verdict.status !== "WARN" && verdict.status !== "FAIL") continue;
+      const ruleId = normalizeRadarRuleId(verdict.checkId);
+      lines.push(
+        this.buildAlertLine({
+          room: input.room,
+          member: input.member,
+          gate: input.gate,
+          verdict,
+          turnId: input.turnId,
+          headSha: input.headSha,
+          alertKey: input.alertKey,
+          dedupeKey: `${input.dedupeKey}:${ruleId}`,
+          timestamp: input.timestamp,
+          secret: input.secret,
+        }),
+      );
+    }
+    return lines;
+  }
+
+  /**
+   * Append validated flat v2 JSONL records atomically with owner-only permissions (0700 dir / 0600 file).
+   */
+  private async appendLedgerLines(room: RoomRecord, lines: readonly RadarLedgerLineRecord[]): Promise<void> {
+    if (this.store.readOnly || lines.length === 0) return;
+    const validated = lines.map((line) => RadarLedgerLine.parse(line));
+    const serialized = `${validated.map((line) => JSON.stringify(line)).join("\n")}\n`;
     const path = radarLedgerPath(room);
     const previous = this.ledgerQueues.get(path) ?? Promise.resolve();
     const next = previous
@@ -1263,10 +2208,13 @@ export class RadarEngine {
           if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return "";
           throw err;
         });
-        const serialized = `${JSON.stringify(event)}\n`;
         const temp = `${path}.${randomUUID()}.tmp`;
-        await writeFile(temp, `${existing}${serialized}`, { mode: 0o600, flag: "wx" });
-        await rename(temp, path);
+        try {
+          await writeFile(temp, `${existing}${serialized}`, { mode: 0o600, flag: "wx" });
+          await rename(temp, path);
+        } finally {
+          await rm(temp, { force: true }).catch(() => undefined);
+        }
       })
       .finally(() => {
         if (this.ledgerQueues.get(path) === next) this.ledgerQueues.delete(path);
@@ -1293,25 +2241,7 @@ export class RadarEngine {
 
     if (!paseo || this.store.readOnly) return;
 
-    const roomCoordinators = this.store
-      .members(room.id)
-      .filter((candidate) => !candidate.archivedAt && isDirectorRole(candidate.role));
-
-    let targets = roomCoordinators;
-    if (targets.length === 0) {
-      const chain = new Set(decisionChain(this.store, member.id));
-      const allCoordinators = this.store
-        .members()
-        .filter((candidate) => !candidate.archivedAt && isDirectorRole(candidate.role));
-      const chainCoordinators = allCoordinators.filter((candidate) => chain.has(candidate.id));
-      const globalDirectors = allCoordinators.filter((candidate) => candidate.role === "director");
-      targets =
-        chainCoordinators.length > 0
-          ? chainCoordinators
-          : globalDirectors.length > 0
-            ? globalDirectors
-            : allCoordinators;
-    }
+    const targets = this.resolveCoordinators(room, member);
 
     for (const coordinator of targets) {
       const fresh = this.store.member(coordinator.id);

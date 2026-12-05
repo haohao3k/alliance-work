@@ -211,6 +211,10 @@ test("Director and legacy HQ prompts enforce Human Communication Contract, singl
     assert.match(text, /Verification result/i, `${label} must require Verification result`);
     assert.match(text, /Decision \/ action needed from Human/i, `${label} must require Decision/action`);
     assert.match(text, /Never auto-spawn Supervisor/i, `${label} must forbid auto-spawning Supervisor`);
+    assert.match(text, /\[Caller: poke\]/, `${label} must document Poke caller contract`);
+    assert.match(text, /human_tradeoff_required/, `${label} must document Poke JSON schema`);
+    assert.match(text, /--override-radar/, `${label} must document critical Radar hard-block override`);
+    assert.match(text, /obligations list/, `${label} must document active-only obligations list`);
   }
   assert.match(lead, /1 live Lead per repo/i);
   assert.match(friction, /radar\/events\.jsonl/);

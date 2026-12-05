@@ -3,9 +3,15 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { PluginHookAgent } from "@getpaseo/plugin/server";
 import type { z } from "zod";
-import type { Acceptance, HandbackPhaseName, RoleName, RoomRecord } from "../shared/contracts";
+import type {
+  Acceptance,
+  HandbackPhaseName,
+  RadarOverrideRecord,
+  RoleName,
+  RoomRecord,
+} from "../shared/contracts";
 import type { Contributor } from "../shared/integration.mjs";
-import type { Obligation } from "../shared/obligations";
+import { normalizeObligationRecord, type Obligation } from "../shared/obligations";
 import { accountsOf, apartFromLimit, harnessOf, heldByLimits } from "../shared/operations";
 import { guardWrites, StoreBlockedError, storeAccess } from "./store-compat.mjs";
 
@@ -59,6 +65,7 @@ export interface MemberRecord {
   parentId: string | null;
   assignment: string;
   cwd?: string;
+  workspaceId?: string | null;
   lastOutcome: string | null;
   resultPath: string | null;
   decision: "open" | "accepted" | "rejected" | "closed";
@@ -116,6 +123,7 @@ export interface MemberRecord {
   approvals?: { id: string; since: number }[];
   denied?: { requestId: string; tool: string; command: string | null; at: string };
   lastAcceptance?: z.infer<typeof Acceptance>;
+  radarOverride?: RadarOverrideRecord;
 }
 
 /** True while Alliance must not prompt this member by itself: its provider is signed out. */
@@ -254,7 +262,7 @@ export class RoomStore {
 
   obligations(): Obligation[] {
     return (this.db.prepare("SELECT data FROM obligations ORDER BY rowid").all() as { data: string }[]).map(
-      (r) => JSON.parse(r.data),
+      (r) => normalizeObligationRecord(JSON.parse(r.data) as Record<string, unknown>),
     );
   }
 
@@ -262,7 +270,7 @@ export class RoomStore {
     const row = this.db.prepare("SELECT data FROM obligations WHERE key=?").get(key) as
       | { data: string }
       | undefined;
-    return row ? JSON.parse(row.data) : undefined;
+    return row ? normalizeObligationRecord(JSON.parse(row.data) as Record<string, unknown>) : undefined;
   }
 
   obligationHistory(key: string): Obligation[] {
@@ -270,7 +278,7 @@ export class RoomStore {
       this.db.prepare("SELECT data FROM obligation_history WHERE key=? ORDER BY revision").all(key) as {
         data: string;
       }[]
-    ).map((r) => JSON.parse(r.data));
+    ).map((r) => normalizeObligationRecord(JSON.parse(r.data) as Record<string, unknown>));
   }
 
   saveObligation(o: Obligation, revision?: number) {

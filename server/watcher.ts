@@ -32,6 +32,7 @@ export interface WatcherOptions extends ActivityMonitorOptions {
   quiescentDeadlockMs?: number;
   quiescentRepeatMs?: number;
   radarAlerts?: (agentId: string) => readonly LiveActivityAlert[];
+  onSweepTick?: (now: number) => void;
 }
 
 /**
@@ -53,6 +54,7 @@ export class AllianceWatcher {
   private readonly quiescentDeadlockMs: number;
   private readonly quiescentRepeatMs: number;
   private readonly radarAlerts?: (agentId: string) => readonly LiveActivityAlert[];
+  private readonly onSweepTick?: (now: number) => void;
   readonly activity: NativeActivityMonitor;
   private running?: Promise<void>;
   private stopped = false;
@@ -67,6 +69,7 @@ export class AllianceWatcher {
     this.quiescentDeadlockMs = options?.quiescentDeadlockMs ?? QUIESCENT_DEADLOCK_MS;
     this.quiescentRepeatMs = options?.quiescentRepeatMs ?? QUIESCENT_REPEAT_MS;
     this.radarAlerts = options?.radarAlerts;
+    this.onSweepTick = options?.onSweepTick;
     this.activity = new NativeActivityMonitor(store, now, options);
   }
 
@@ -127,6 +130,7 @@ export class AllianceWatcher {
     await this.checkQuiescentDeadlocks(api, liveAgents);
     await this.emitHqAlertCards(pluginApi === undefined ? api : pluginApi);
     await flushDueObserverDigests(api, this.store, this.now());
+    if (!this.stopped) this.onSweepTick?.(this.now());
   }
 
   private async checkApprovals(id: string, agent: LiveAgent | undefined, listedAt: number, api: PaseoApi) {

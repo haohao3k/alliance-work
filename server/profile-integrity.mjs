@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { lstat, readdir, readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
@@ -44,6 +45,16 @@ export async function assertNoLinks(path) {
     try {
       if ((await lstat(current)).isSymbolicLink())
         throw new Error(`Symlink is not an Alliance home: ${current}`);
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+  }
+}
+export function assertNoLinksSync(path) {
+  const full = resolve(path);
+  for (let current = full; current !== dirname(current); current = dirname(current)) {
+    try {
+      if (lstatSync(current).isSymbolicLink()) throw new Error(`Symlink is not an Alliance home: ${current}`);
     } catch (e) {
       if (e.code !== "ENOENT") throw e;
     }

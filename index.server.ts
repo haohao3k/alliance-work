@@ -14,7 +14,7 @@ import { directorySuggestions } from "./server/directories";
 import { composeInstruction, effortFloorNotice } from "./server/instructions";
 import { nativeChildRefusal } from "./server/native-gate";
 import { openAccount } from "./server/open-accounts";
-import { memberCreationRefusal, singletonCreationRefusal } from "./server/role-gate";
+import { memberCreationRefusal, scratchCwdRefusal, singletonCreationRefusal } from "./server/role-gate";
 import { AllianceRuntime, allianceProvider } from "./server/runtime";
 import { scratchEnvironment } from "./server/scratch.mjs";
 import { projectSkillSettings, saveProjectSkills } from "./server/skill-settings.mjs";
@@ -44,7 +44,19 @@ import {
 } from "./shared/contracts";
 import { allowedModel, isBelowEffortFloor, refusedModel } from "./shared/model-rules.mjs";
 import { agentTitle } from "./shared/naming";
-import { obligationAction, obligationAdd, obligationHistory, obligationList } from "./shared/obligations";
+import {
+  obligationAction,
+  obligationAdd,
+  obligationHistory,
+  obligationList,
+  obligationMilestone,
+} from "./shared/obligations";
+import {
+  observerConfigRead,
+  observerConfigSave,
+  observerConfigTest,
+  observerScanRun,
+} from "./shared/observer-contracts";
 import { radarEventsRead } from "./shared/radar-contracts";
 import { memberMode } from "./shared/role-tools.mjs";
 import { routingRead, routingReset, routingResolve, routingSave } from "./shared/routing-contracts";
@@ -136,7 +148,12 @@ export default function contribute(server: PluginServerContext) {
   );
 
   // Obligations
-  server.handle(obligationList, async ({ ownerId }) => (await get()).obligations.list(ownerId));
+  server.handle(obligationList, async (filter) => (await get()).obligations.list(filter));
+  server.handle(obligationMilestone, async ({ roomId, milestone }) => {
+    const obs = (await get()).obligations;
+    if (milestone === undefined) return { roomId: roomId ?? null, milestone: obs.activeMilestone(roomId) };
+    return obs.setActiveMilestone(milestone, roomId);
+  });
   server.handle(obligationHistory, async ({ key }) => (await get()).store.obligationHistory(key));
   server.handle(obligationAdd, async (input, { paseo }) => (await get(paseo)).obligations.add(input, paseo));
   server.handle(obligationAction, async (input, { paseo }) =>
@@ -148,16 +165,36 @@ export default function contribute(server: PluginServerContext) {
     (await get(paseo)).tell(
       input.agentId,
       input.message,
-      { interrupt: input.interrupt, actorId: input.actorId },
+      { interrupt: input.interrupt, actorId: input.actorId, caller: input.caller },
       paseo,
     ),
   );
   server.handle(memberHandback, async (input, { paseo }) =>
     (await get(paseo)).handback(input.agentId, input.phase, input.reason, input.actorId, paseo),
   );
-  server.handle(radarEventsRead, async ({ roomId, agentId, limit }) => ({
-    events: await (await get()).radar.readEvents(roomId, { agentId, limit }),
-  }));
+  server.handle(
+    radarEventsRead,
+    async ({ roomId, agentId, severity, ruleId, gate, includeOverrides, limit }) =>
+      (await get()).radar.readLedger(roomId, {
+        agentId,
+        severity,
+        ruleId,
+        gate,
+        includeOverrides,
+        limit,
+      }),
+  );
+  server.handle(observerConfigRead, async () => (await get()).observerConfigState());
+  server.handle(observerConfigSave, async (input) => {
+    await admin.requireGrant(input.grant);
+    return (await get()).saveObserverConfig(input);
+  });
+  server.handle(observerConfigTest, async (input) =>
+    (await get()).testObserverEndpoint(input, admin.requireGrant),
+  );
+  server.handle(observerScanRun, async (input, { paseo }) =>
+    (await get(paseo)).runObserverScan(input, paseo),
+  );
   server.handle(memberOwner, async (input, { paseo }) =>
     (await get(paseo)).changeMemberOwner(input.agentId, input.ownerId, input.revision, input.evidence, paseo),
   );
@@ -203,7 +240,12 @@ export default function contribute(server: PluginServerContext) {
       paseo,
       input.integration,
       input.analysisRoot,
-      { rework: input.rework, park: input.park, checkout: input.checkout },
+      {
+        rework: input.rework,
+        park: input.park,
+        checkout: input.checkout,
+        overrideRadar: input.overrideRadar,
+      },
     );
     if (!res.saved) throw new Error("members.disposition expected a committed decision");
     return res;
@@ -219,7 +261,7 @@ export default function contribute(server: PluginServerContext) {
       paseo,
       input.integration,
       input.analysisRoot,
-      { checkout: input.checkout, dryRun: true },
+      { checkout: input.checkout, dryRun: true, overrideRadar: input.overrideRadar },
     );
     if (res.saved || !res.dryRun) throw new Error("members.accept_check must never commit a decision");
     return {
@@ -242,6 +284,12 @@ export default function contribute(server: PluginServerContext) {
       instance,
     );
     if (singletonRefusal) throw new Error(singletonRefusal);
+    const scratchRefusal = await scratchCwdRefusal(
+      { provider: request.config.provider, cwd: request.config.cwd, env: request.env },
+      paseo,
+      instance,
+    );
+    if (scratchRefusal) throw new Error(scratchRefusal);
     const instruction = await instance.instruction(request.config.provider, request.config.cwd, paseo);
     const room = await instance.roomFor(request.config.cwd);
     const selected = await instance.selectModel(
@@ -407,7 +455,11 @@ export default function contribute(server: PluginServerContext) {
 
   server.addHook("agent.archive.after", async ({ agent }, ctx) => {
     if (allianceProvider(agent.provider)) {
-      await (await get(ctx?.paseo)).archived(agent.id);
+      await (await get(ctx?.paseo)).archived(agent.id, {
+        workspaceId: agent.workspaceId,
+        cwd: agent.cwd,
+        paseo: ctx?.paseo,
+      });
     }
   });
 

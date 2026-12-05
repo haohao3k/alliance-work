@@ -191,6 +191,15 @@ async function executeFlush(api: PaseoApi, store: RoomStore, now: number): Promi
     if (digest.dueAt > now) continue;
 
     const target = store.member(digest.observerId);
+    const isOperationalNotice = digest.kind === "quota" || digest.kind === "signin";
+    if (
+      target &&
+      !isOperationalNotice &&
+      (target.role === "lead" || target.role === "peer" || target.role === "lens")
+    ) {
+      store.saveObserverDigest({ ...digest, status: "canceled" });
+      continue;
+    }
     if (!target || target.archivedAt || signInHeld(target, now) || store.heldUntil(target.id, now) !== null) {
       if (!target || target.archivedAt) store.saveObserverDigest({ ...digest, status: "canceled" });
       continue;

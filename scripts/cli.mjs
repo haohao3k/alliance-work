@@ -122,6 +122,12 @@ const values = new Set([
   "--min-age-minutes",
   "--tier",
   "--role",
+  "--max-chunks",
+  "--scope",
+  "--milestone",
+  "--room",
+  "--override-radar",
+  "--caller",
 ]);
 const switches = new Set([
   "--help",
@@ -140,6 +146,9 @@ const switches = new Set([
   "--apply",
   "--park",
   "--dry-run",
+  "--force",
+  "--all",
+  "--include-dormant",
 ]);
 
 const help = `Alliance Work — lean isolated agent rooms on native Paseo
@@ -147,17 +156,18 @@ const help = `Alliance Work — lean isolated agent rooms on native Paseo
 Coordination:
   alliance-work status [--json]
   alliance-work room name --kind KIND "the work in a few words"
-  alliance-work tell <agent-id> (--file <path> | <message...>) [--interrupt]
+  alliance-work tell <agent-id> (--file <path> | <message...>) [--caller NAME] [--interrupt]
   alliance-work handback [--agent ID] --phase active|review|blocked|waiting|archived --reason TEXT
   alliance-work verify --scenario NAME [--kind test|runtime|analysis] [--base BASE_SHA] -- COMMAND [ARGS...]
-  alliance-work accept --agent ID --report /abs/report.json [--checkout DIR] [--product /abs/journey.json] [--integration /abs/plan.json] [--dry-run]
+  alliance-work accept --agent ID --report /abs/report.json [--checkout DIR] [--product /abs/journey.json] [--integration /abs/plan.json] [--override-radar TEXT] [--dry-run]
   alliance-work reject --agent ID --reason TEXT [--rework TEXT | --park]
   alliance-work close --agent ID[,ID...] --reason TEXT
-  alliance-work obligations list [--owner ID|Human] | add|action --file FILE | history --key KEY
+  alliance-work obligations list [--owner ID|Human] [--room ID] [--scope p0|milestone|backlog] [--milestone NAME] [--include-dormant] [--all] | milestone [get|set NAME|clear] [--room ID] | add|action --file FILE | history --key KEY
   alliance-work members owner --agent ID --owner ID|Human --revision N --evidence FILE
   alliance-work models show [--refresh] [--json]
   alliance-work models doctor [--json]
   alliance-work route resolve --tier TIER [--role director|hq|supervisor|lead|peer|lens] [--refresh] [--json]
+  alliance-work observer status [--json] | scan [path] [--max-chunks N] [--force] [--json] | test [--json]
   alliance-work scratch clean [SUBPATH]
 
 Operations & Auth (Human):
@@ -180,19 +190,22 @@ const obligationsHelp = `Record material future work so it survives the session;
 
   alliance-work obligations add --file OBLIGATION.json
   alliance-work obligations action --file ACTION.json
-  alliance-work obligations list [--owner ID|Human]
+  alliance-work obligations list [--owner ID|Human] [--room ID] [--scope p0|milestone|backlog] [--milestone NAME] [--include-dormant] [--all]
+  alliance-work obligations milestone [get | set NAME | clear] [--room ID]
   alliance-work obligations history --key KEY
 
-ACTION.json carries key, current ownerId, revision, action (observe|reconcile|handoff|fulfill|cancel),
+Default \`obligations list\` returns ONLY active P0 + Active Milestone items (stale >24h auto-dormant).
+ACTION.json carries key, current ownerId, revision, action (observe|reconcile|handoff|reopen|fulfill|cancel),
 and evidence (absolute regular file <= 4 MiB, SHA-256 recorded).
 `;
 
 const verifyHelp = `Bind proof to an immutable candidate (verify), then record the decision (accept).
 
   alliance-work verify --scenario NAME [--kind test|runtime|analysis] [--base BASE_SHA] -- COMMAND [ARGS...]
-  alliance-work accept --agent ID --report /abs/report.json [--checkout DIR] [--product /abs/journey.json] [--dry-run]
+  alliance-work accept --agent ID --report /abs/report.json [--checkout DIR] [--product /abs/journey.json] [--override-radar TEXT] [--dry-run]
 
---dry-run runs all acceptance and integration blockers without mutating state.
+--dry-run runs all acceptance, integration, and Radar Conditional Hard Gate blockers without mutating state.
+--override-radar "<technical justification >=16 chars>" overrides critical Radar hard blockers (Director/HQ/Human only; audited in SQLite + radar/events.jsonl).
 `;
 
 const removedCommands = {
@@ -346,7 +359,9 @@ try {
   } else if (command === "tell") {
     const targetId = flags["--agent"] ?? positional[1];
     if (!targetId)
-      throw new Error("Usage: alliance-work tell <agent-id> (--file <path> | <message...>) [--interrupt]");
+      throw new Error(
+        "Usage: alliance-work tell <agent-id> (--file <path> | <message...>) [--caller NAME] [--interrupt]",
+      );
     const inlineParts = flags["--agent"] ? positional.slice(1) : positional.slice(2);
     if (flags["--file"] && inlineParts.length)
       throw new Error("Choose --file <path> or an inline message, not both");
@@ -361,6 +376,7 @@ try {
           agentId: targetId,
           message,
           actorId: caller(),
+          ...(flags["--caller"] ? { caller: flags["--caller"] } : {}),
           ...(flags["--interrupt"] ? { interrupt: true } : {}),
         }),
       );
@@ -404,7 +420,26 @@ try {
       const action = positional[1];
       if (action === "list") {
         method = "obligations.list";
-        input = flags["--owner"] ? { ownerId: flags["--owner"] === "Human" ? null : flags["--owner"] } : {};
+        input = {
+          ...(flags["--owner"] ? { ownerId: flags["--owner"] === "Human" ? null : flags["--owner"] } : {}),
+          ...(flags["--room"] ? { roomId: flags["--room"] } : {}),
+          ...(flags["--scope"] ? { scope: flags["--scope"] } : {}),
+          ...(flags["--milestone"] ? { milestone: flags["--milestone"] } : {}),
+          ...(flags["--all"] ? { all: true } : {}),
+          ...(flags["--include-dormant"] ? { includeDormant: true } : {}),
+        };
+      } else if (action === "milestone") {
+        method = "obligations.milestone";
+        const sub = positional[2] ?? "get";
+        if (sub === "get") {
+          input = { ...(flags["--room"] ? { roomId: flags["--room"] } : {}) };
+        } else if (sub === "set" && positional[3]) {
+          input = { milestone: positional[3], ...(flags["--room"] ? { roomId: flags["--room"] } : {}) };
+        } else if (sub === "clear") {
+          input = { milestone: null, ...(flags["--room"] ? { roomId: flags["--room"] } : {}) };
+        } else {
+          throw new Error("Usage: obligations milestone [get | set NAME | clear] [--room ID]");
+        }
       } else if (action === "history" && flags["--key"]) {
         method = "obligations.history";
         input = { key: flags["--key"] };
@@ -413,7 +448,7 @@ try {
         input = JSON.parse(await readFile(resolve(flags["--file"]), "utf8"));
       } else
         throw new Error(
-          "Usage: obligations list [--owner ID|Human] | add|action --file FILE | history --key KEY",
+          "Usage: obligations list [--owner ID|Human] [--room ID] [--scope p0|milestone|backlog] [--milestone NAME] [--include-dormant] [--all] | milestone [get|set NAME|clear] [--room ID] | add|action --file FILE | history --key KEY",
         );
     } else if (command === "members") {
       if (positional[1] !== "owner")
@@ -579,9 +614,78 @@ try {
     } finally {
       await client.close();
     }
+  } else if (command === "observer") {
+    const sub = positional[1];
+    if (!["status", "scan", "test"].includes(sub)) {
+      throw new Error(
+        "Usage: alliance-work observer status [--json] | scan [path] [--max-chunks N] [--force] [--json] | test [--json]",
+      );
+    }
+    const client = await daemonClient(home, "alliance-observer");
+    try {
+      if (sub === "status") {
+        const state = await client.invokePluginRpc("alliance-work", "observer.config.read", {});
+        if (flags["--json"]) {
+          output(state);
+        } else {
+          const s1 = state.system1;
+          const s2 = state.system2;
+          const sw = state.sweep;
+          const sys2Route = state.resolvedSystem2
+            ? `${state.resolvedSystem2.harness}/${state.resolvedSystem2.model} (${state.resolvedSystem2.effort}, tier=${state.resolvedSystem2.tierId})`
+            : "unresolved";
+          const keyLabel = s1.hasApiKey ? `configured (${s1.apiKeyHint ?? "••••"})` : "not set";
+          const srcwalkLabel = state.srcwalkDetected?.available
+            ? `available (${state.srcwalkDetected.path})`
+            : "fallback (built-in import graph)";
+          output(
+            [
+              `Observer (${state.source}, revision ${state.revision})`,
+              `System 1: ${s1.enabled ? "ENABLED" : "disabled"} · adapter=${s1.adapter} · model=${s1.model || "(unset)"} · endpoint=${s1.endpoint || "(unset)"} · key=${keyLabel}`,
+              `Thresholds: warn=${s1.warnProbability} · escalate=${s1.escalateProbability} · urgency=${s1.urgencyThreshold} · timeout=${s1.timeoutMs}ms`,
+              `System 2: mode=${s2.mode} · effort=${s2.effort} · action=${s2.escalationAction} · route=${s2.provider && s2.model ? `${s2.provider}/${s2.model} (pinned)` : `Auto Strong Tier -> ${sys2Route}`}`,
+              `Sweep: srcwalk=${srcwalkLabel} · caps=${sw.maxChunksPerSweep} chunks / ${sw.maxFilesPerChunk} files / ${sw.maxChunkBytes}B · idleOnly=${sw.idleOnly}`,
+            ].join("\n"),
+          );
+        }
+      } else if (sub === "test") {
+        const result = await client.invokePluginRpc("alliance-work", "observer.config.test", {});
+        if (flags["--json"]) {
+          output(result);
+        } else {
+          output(
+            result.ok
+              ? `PASS · ${result.adapter}/${result.model} · HTTP ${result.status} · ${result.latencyMs}ms · p=${result.probability}`
+              : `FAIL · ${result.adapter}/${result.model || "(unset)"} · HTTP ${result.status ?? "n/a"} · ${result.latencyMs}ms · ${result.error ?? "unknown error"}`,
+          );
+        }
+        if (!result.ok) process.exitCode = 1;
+      } else if (sub === "scan") {
+        const targetPath = resolve(positional[2] ?? flags["--project"] ?? process.cwd());
+        const maxChunks = flags["--max-chunks"] !== undefined ? Number(flags["--max-chunks"]) : undefined;
+        if (maxChunks !== undefined && (!Number.isInteger(maxChunks) || maxChunks < 1 || maxChunks > 200)) {
+          throw new Error("--max-chunks must be an integer between 1 and 200.");
+        }
+        const result = await client.invokePluginRpc("alliance-work", "observer.scan.run", {
+          path: targetPath,
+          ...(maxChunks !== undefined ? { maxChunks } : {}),
+          ...(flags["--force"] ? { force: true } : {}),
+        });
+        if (flags["--json"]) {
+          output(result);
+        } else {
+          output((result.summaryLines ?? []).join("\n"));
+        }
+        if (!result.ok) process.exitCode = 1;
+      }
+    } finally {
+      await client.close();
+    }
   } else if (command === "accept") {
     if (!flags["--agent"] || !flags["--report"])
-      throw new Error("Usage: alliance-work accept --agent ID --report /abs/report.json [--dry-run]");
+      throw new Error(
+        "Usage: alliance-work accept --agent ID --report /abs/report.json [--override-radar TEXT] [--dry-run]",
+      );
     if (flags["--integration"] && !flags["--product"])
       throw new Error("--integration requires --product; technical acceptance remains accept --report");
     if (flags["--analysis-root"] && (flags["--product"] || flags["--integration"]))
@@ -609,6 +713,7 @@ try {
         actorId,
         ...(flags["--analysis-root"] ? { analysisRoot: resolve(flags["--analysis-root"]) } : {}),
         ...(flags["--checkout"] ? { checkout: resolve(flags["--checkout"]) } : {}),
+        ...(flags["--override-radar"] !== undefined ? { overrideRadar: flags["--override-radar"] } : {}),
         ...(integration ? { integration } : {}),
         ...(flags["--product"]
           ? { product: JSON.parse(await readFile(resolve(flags["--product"]), "utf8")) }

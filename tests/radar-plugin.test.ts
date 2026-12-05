@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { promisify } from "node:util";
 import contribute from "../index.server";
+import { canOverrideCriticalRadar } from "../server/authority";
 import { runVerification } from "../server/evidence.mjs";
 import {
   detectBriefLayer1Signals,
@@ -37,7 +38,7 @@ import { AllianceRuntime } from "../server/runtime";
 import { type MemberRecord, RoomStore } from "../server/store";
 import { AllianceWatcher } from "../server/watcher";
 import { ALLIANCE_ALERT_KIND } from "../shared/contracts";
-import { RadarEventRecord } from "../shared/radar-contracts";
+import { RadarAlertLine, RadarOverrideLine } from "../shared/radar-contracts";
 
 const exec = promisify(execFile);
 const projectRoot = join(import.meta.dirname, "..");
@@ -233,8 +234,8 @@ test("Radar ruleset registers exact 20 room-radar (15+5) + 11 decision-radar (8+
   );
 });
 
-test("Code-level invariants enforce evidence_bound_verdict downgrade and signal_only_escalation silence", () => {
-  // Missing, generic, or backticked non-evidence MUST be rejected and downgraded from FAIL -> UNVERIFIED_RISK
+test("Code-level invariants enforce evidence_bound_verdict auto-discard and signal_only_escalation silence", () => {
+  // Missing, generic, weak prose, or probability-only evidence MUST be rejected and auto-discarded (returns null) for BOTH WARN & FAIL
   for (const bad of [
     "",
     "   ",
@@ -243,25 +244,25 @@ test("Code-level invariants enforce evidence_bound_verdict downgrade and signal_
     "looks suspicious",
     "probably broken",
     "general concern",
+    "output: weird",
+    "system1 worker_state p=0.72",
     "Violated `scope_creep_or_wrong_owner`",
     "Worker is `probably drifting` off task",
     "See `something suspicious` in output",
   ]) {
     assert.equal(hasConcretePrimaryEvidence(bad), false, `expected non-evidence: ${JSON.stringify(bad)}`);
-    const enforced = enforceEvidenceBoundVerdict({
-      checkId: "dropped_objection_or_risk",
-      suite: "room-radar",
-      status: "FAIL",
-      urgency: 2,
-      evidence: bad,
-      recommendation: "Check report",
-      source: "layer2",
-    });
-    assert.equal(enforced.status, "UNVERIFIED_RISK");
-    assert.equal(enforced.downgradedFrom, "FAIL");
-    assert.ok(enforced.downgradeReason?.includes("evidence_bound_verdict"));
-    assert.ok(enforced.verificationStep && enforced.verificationStep.length > 10);
-    assert.ok(enforced.urgency <= 1);
+    for (const status of ["FAIL", "WARN"] as const) {
+      const enforced = enforceEvidenceBoundVerdict({
+        checkId: "dropped_objection_or_risk",
+        suite: "room-radar",
+        status,
+        urgency: 2,
+        evidence: bad,
+        recommendation: "Check report",
+        source: "layer2",
+      });
+      assert.equal(enforced, null, `unbacked ${status} must be auto-discarded (null)`);
+    }
   }
 
   // Concrete primary evidence (path:line, commit SHA, diff hunk, structured log/activity anchor) preserves FAIL
@@ -282,6 +283,7 @@ test("Code-level invariants enforce evidence_bound_verdict downgrade and signal_
       recommendation: "Restore test",
       source: "layer2",
     });
+    assert.ok(kept, `expected concrete evidence to keep FAIL: ${good}`);
     assert.equal(kept.status, "FAIL");
     assert.equal(kept.downgradedFrom, undefined);
   }
@@ -301,9 +303,10 @@ test("Code-level invariants enforce evidence_bound_verdict downgrade and signal_
   assert.equal(clean.silent, true);
   assert.equal(clean.escalate, false);
   assert.equal(clean.emitAlertCard, false);
+  assert.equal(clean.discardedCount, 0);
 
-  // Unanchored FAIL downgraded to UNVERIFIED_RISK never emits a red FAIL alert card
-  const downgraded = evaluateSignalOnlyEscalation([
+  // Unanchored FAIL & WARN are auto-discarded -> silent PASS with discardedCount=2, zero alert card
+  const discarded = evaluateSignalOnlyEscalation([
     {
       checkId: "evidence_lacks_support",
       suite: "room-radar",
@@ -312,10 +315,20 @@ test("Code-level invariants enforce evidence_bound_verdict downgrade and signal_
       evidence: "looks unverified",
       recommendation: "Check output",
     },
+    {
+      checkId: "dropped_objection_or_risk",
+      suite: "room-radar",
+      status: "WARN",
+      urgency: 1,
+      evidence: "output: weird",
+      recommendation: "Check report",
+    },
   ]);
-  assert.equal(downgraded.overallStatus, "UNVERIFIED_RISK");
-  assert.equal(downgraded.emitAlertCard, false);
-  assert.equal(downgraded.failVerdicts.length, 0);
+  assert.equal(discarded.overallStatus, "PASS");
+  assert.equal(discarded.silent, true);
+  assert.equal(discarded.emitAlertCard, false);
+  assert.equal(discarded.failVerdicts.length, 0);
+  assert.equal(discarded.discardedCount, 2);
 });
 
 test("Layer 1 deterministic 0-token sensors detect brief, effort, diff (skip/empty-catch/secret), and ownership contention", async () => {
@@ -494,11 +507,11 @@ test("Layer 2 stateless 1-shot judge parses strict JSON, enforces evidence_bound
   });
 
   const parsed = parseRadarJudgeOutput(envelope, rules);
-  assert.equal(parsed.verdicts.length, 2, "hallucinated checkId must be filtered out");
-  const downgraded = parsed.verdicts.find((v) => v.checkId === "dropped_objection_or_risk");
+  assert.equal(parsed.verdicts.length, 1, "unanchored FAIL & hallucinated checkId must be filtered out");
+  assert.equal(parsed.discardedCount, 1, "unanchored FAIL must be counted in discardedCount");
+  const discarded = parsed.verdicts.find((v) => v.checkId === "dropped_objection_or_risk");
   const anchored = parsed.verdicts.find((v) => v.checkId === "unneeded_compat_shim");
-  assert.equal(downgraded?.status, "UNVERIFIED_RISK", "unanchored LLM FAIL must be downgraded in code");
-  assert.equal(downgraded?.downgradedFrom, "FAIL");
+  assert.equal(discarded, undefined, "unanchored LLM FAIL must be auto-discarded in code");
   assert.equal(anchored?.status, "FAIL", "evidence-bound LLM FAIL remains FAIL");
 
   // Runner throws -> degrades cleanly without crashing
@@ -527,7 +540,7 @@ test("Layer 2 stateless 1-shot judge parses strict JSON, enforces evidence_bound
   assert.equal(offline.error, null);
 });
 
-test("End-to-end Radar Plugin daemon hooks: 4 gates, JSONL persistence (0600/0700), signal-only silence, zero-steer, and Soft Accept Gate (hq & director)", async () => {
+test("End-to-end Radar Plugin daemon hooks: 4 gates, JSONL persistence (0600/0700), signal-only silence, zero-steer, and Conditional Hard Gate + --override-radar (hq & director)", async () => {
   const { dir, repo, cleanup } = await makeTempEnv();
   try {
     const gitEnv = await initGitRepo(repo);
@@ -680,32 +693,29 @@ test("End-to-end Radar Plugin daemon hooks: 4 gates, JSONL persistence (0600/070
       "FAIL scan must emit 0-token alliance-alert card onto room HQ timeline",
     );
 
-    // 3. Introduce a diff with skipped test + empty catch, commit it, and run `handback --phase review`
+    // 3. Introduce a diff with ONLY a non-critical empty catch (no test.skip yet), commit it, and run `handback --phase review`
     await writeFile(
       join(repo, "app.ts"),
-      `${[
-        "export function sum(a: number, b: number) {",
-        "  try { return a + b; } catch (e) {}",
-        "}",
-        "export function check() { test.skip('disabled', () => {}); }",
-      ].join("\n")}\n`,
+      `${["export function sum(a: number, b: number) {", "  try { return a + b; } catch (e) {}", "}"].join(
+        "\n",
+      )}\n`,
     );
     await exec("git", ["add", "app.ts"], { cwd: repo, env: gitEnv });
-    await exec("git", ["commit", "-qm", "introduce risky diff"], { cwd: repo, env: gitEnv });
+    await exec("git", ["commit", "-qm", "introduce non-critical empty catch"], { cwd: repo, env: gitEnv });
 
     runtime.setRadarJudgeRunner(async ({ snapshot, rules }) => {
       observedGates.push(`${snapshot.gate}:${snapshot.agentId}:${rules.length}`);
       return {
         model: "mock/fast-judge",
         rawText: JSON.stringify({
-          summary: "Skipped test and empty catch in handback diff",
+          summary: "Empty catch in handback diff",
           verdicts: [
             {
               checkId: "unreported_shortcut_or_workaround",
               status: "FAIL",
               urgency: 2,
-              evidence: "app.ts:4 added test.skip without reporting in handback",
-              recommendation: "Remove test.skip or document waiver",
+              evidence: "app.ts:2 added empty catch without reporting in handback",
+              recommendation: "Surface or log the error instead of swallowing it",
             },
           ],
         }),
@@ -737,7 +747,7 @@ test("End-to-end Radar Plugin daemon hooks: 4 gates, JSONL persistence (0600/070
       "root coordinator reporting to Human must run room-radar:handback (6 checks)",
     );
 
-    // 5. Soft Accept Gate: dryRun surfaces radarWarnings with ok=true, AND real accept commits (saved=true, NEVER hard-blocked!)
+    // 5a. Non-critical FAIL stays Soft Gate: dryRun surfaces radarWarnings with ok=true, AND real accept commits without override
     agents["peer-1"].status = "idle";
     agents["peer-1"].activeTurn = null;
     const verificationDir = join(room.artifacts, "candidates", "peer-1-verify");
@@ -764,19 +774,17 @@ test("End-to-end Radar Plugin daemon hooks: 4 gates, JSONL persistence (0600/070
     );
     assert.equal(dryRun.saved, false);
     assert.equal(dryRun.dryRun, true);
-    assert.equal(dryRun.ok, true, "Soft Accept Gate must NEVER set ok=false on accept --dry-run");
-    assert.deepEqual(dryRun.blockers, [], "Soft Accept Gate must NEVER add Radar findings to blockers");
+    assert.equal(dryRun.ok, true, "Non-critical FAIL must keep Soft Gate ok=true on accept --dry-run");
+    assert.deepEqual(dryRun.blockers, [], "Non-critical FAIL must not add blockers");
     assert.ok(
       (dryRun.radarWarnings?.length ?? 0) >= 2,
-      "accept --dry-run must surface active Radar FAIL/WARN findings in radarWarnings",
+      "accept --dry-run must surface non-critical Radar FAIL findings in radarWarnings",
     );
     assert.ok(
-      dryRun.radarWarnings?.some(
-        (w) => w.includes("silent_fallback_or_swallowed_error") || w.includes("quietly_bypassing_failure"),
-      ),
+      dryRun.radarWarnings?.some((w) => w.includes("silent_fallback_or_swallowed_error")),
+      "silent_fallback_or_swallowed_error remains a non-blocking Soft Gate warning",
     );
 
-    // Real accept MUST succeed (non-blocking soft gate) while attaching radarWarnings & warning summary
     const committed = await runtime.disposition(
       "peer-1",
       "accepted",
@@ -786,20 +794,206 @@ test("End-to-end Radar Plugin daemon hooks: 4 gates, JSONL persistence (0600/070
       "lead-1",
       api,
     );
-    assert.equal(
-      committed.saved,
-      true,
-      "Soft Accept Gate must NEVER hard-block alliance-work accept in v0.3.2",
-    );
+    assert.equal(committed.saved, true, "Non-critical FAIL commits via Soft Gate without override");
     assert.ok((committed.radarWarnings?.length ?? 0) >= 2);
-    assert.match(committed.warning ?? "", /Radar soft accept gate surfaced/);
+    assert.match(committed.warning ?? "", /Radar accept gate surfaced/);
+    assert.equal(committed.radarOverride, undefined);
+
+    // 5b. Critical FAIL (`test_or_contract_hollowing` via test.skip) triggers Conditional Hard Gate!
+    await runtime.startTurn(
+      {
+        id: "peer-1",
+        provider: "alliance-codex-peer",
+        cwd: repo,
+        workspaceId: room.workspaceId,
+        parentAgentId: "lead-1",
+        title: "Peer",
+      },
+      "t-3",
+      api,
+    );
+    await writeFile(
+      join(repo, "app.ts"),
+      `${[
+        "export function sum(a: number, b: number) {",
+        "  return a + b;",
+        "}",
+        "export function check() { test.skip('disabled', () => {}); }",
+      ].join("\n")}\n`,
+    );
+    await exec("git", ["add", "app.ts"], { cwd: repo, env: gitEnv });
+    await exec("git", ["commit", "-qm", "introduce critical skipped test"], { cwd: repo, env: gitEnv });
+
+    await runtime.handback("peer-1", "review", "Added check", "peer-1", api);
+    agents["peer-1"].status = "idle";
+    agents["peer-1"].activeTurn = null;
+    const verificationDir2 = join(room.artifacts, "candidates", "peer-1-verify-2");
+    const recordedCritical = await runVerification({
+      cwd: repo,
+      command: [process.execPath, "-e", "process.exit(0)"],
+      output: verificationDir2,
+      scenario: "Verify critical candidate",
+      kind: "test",
+      agentId: "peer-1",
+    });
+
+    const ledgerFile = radarLedgerPath(room);
+    const ledgerBeforeDryRun = await readFile(ledgerFile, "utf8");
+    const dispositionsDir = join(room.artifacts, "dispositions");
+    const dispositionsBefore = (await readdir(dispositionsDir)).length;
+    const cardsBeforeDryRun = timelineCards.length;
+
+    // 5b.1 Dry-run without override -> ok=false, critical blocker reported, ZERO disk/SQLite/card writes
+    const blockedDryRun = await runtime.disposition(
+      "peer-1",
+      "accepted",
+      recordedCritical.report.candidate.digest,
+      recordedCritical.path,
+      undefined,
+      "lead-1",
+      api,
+      undefined,
+      undefined,
+      { dryRun: true },
+    );
+    assert.equal(blockedDryRun.saved, false);
+    assert.equal(blockedDryRun.dryRun, true);
+    assert.equal(blockedDryRun.ok, false, "Critical FAIL must hard-block accept --dry-run");
+    assert.ok(
+      blockedDryRun.blockers.some(
+        (b) => b.includes("[Radar HARD BLOCK") && b.includes("test_or_contract_hollowing"),
+      ),
+    );
+    assert.equal(await readFile(ledgerFile, "utf8"), ledgerBeforeDryRun, "dry-run must write 0 JSONL lines");
+    assert.equal(
+      (await readdir(dispositionsDir)).length,
+      dispositionsBefore,
+      "dry-run writes 0 dispositions",
+    );
+    assert.equal(timelineCards.length, cardsBeforeDryRun, "dry-run emits 0 timeline cards");
+
+    // 5b.2 Real accept without --override-radar -> throws hard refusal & does not mutate member state
+    await assert.rejects(
+      runtime.disposition(
+        "peer-1",
+        "accepted",
+        recordedCritical.report.candidate.digest,
+        recordedCritical.path,
+        undefined,
+        "hq-1",
+        api,
+      ),
+      /\[Radar HARD BLOCK.*test_or_contract_hollowing/,
+    );
+    assert.equal(runtime.store.member("peer-1")?.decision, "open");
+
+    // 5b.3 Lead WITH valid --override-radar -> refused (only Director/HQ/Human may override) & writes 0 override records
+    const validRationale = "Legacy fixture test intentionally skipped pending upstream harness migration.";
+    await assert.rejects(
+      runtime.disposition(
+        "peer-1",
+        "accepted",
+        recordedCritical.report.candidate.digest,
+        recordedCritical.path,
+        undefined,
+        "lead-1",
+        api,
+        undefined,
+        undefined,
+        { overrideRadar: validRationale },
+      ),
+      /Radar hard-block override requires Director \(legacy HQ\) or Human authority; lead lead-1 cannot bypass/,
+    );
+    assert.equal(runtime.store.member("peer-1")?.decision, "open");
+    assert.equal((await runtime.radar.readLedger(room.id)).overrides.length, 0);
+
+    // 5b.4 Director/HQ WITH short or trivial --override-radar -> refused
+    for (const bad of ["", "too short", "override override bypass lgtm"]) {
+      await assert.rejects(
+        runtime.disposition(
+          "peer-1",
+          "accepted",
+          recordedCritical.report.candidate.digest,
+          recordedCritical.path,
+          undefined,
+          "hq-1",
+          api,
+          undefined,
+          undefined,
+          { overrideRadar: bad },
+        ),
+        /--override-radar/,
+      );
+    }
+
+    // 5b.5 Dry-run as HQ WITH valid --override-radar -> ok=true, ZERO SQLite/JSONL/disposition writes!
+    const ledgerBeforeOvrDry = await readFile(ledgerFile, "utf8");
+    const overrideDryRun = await runtime.disposition(
+      "peer-1",
+      "accepted",
+      recordedCritical.report.candidate.digest,
+      recordedCritical.path,
+      undefined,
+      "hq-1",
+      api,
+      undefined,
+      undefined,
+      { dryRun: true, overrideRadar: validRationale },
+    );
+    assert.equal(overrideDryRun.saved, false);
+    assert.equal(overrideDryRun.dryRun, true);
+    assert.equal(overrideDryRun.ok, true);
+    assert.deepEqual(overrideDryRun.blockers, []);
+    assert.ok(
+      overrideDryRun.radarWarnings?.some(
+        (w) => w.includes("[Radar OVERRIDDEN") && w.includes("test_or_contract_hollowing"),
+      ),
+    );
+    assert.equal(
+      await readFile(ledgerFile, "utf8"),
+      ledgerBeforeOvrDry,
+      "dry-run override must write 0 JSONL lines",
+    );
+    assert.equal(runtime.store.member("peer-1")?.decision, "open", "dry-run override mutates 0 SQLite state");
+    assert.equal((await readdir(dispositionsDir)).length, dispositionsBefore);
+
+    // 5b.6 Real accept as HQ WITH valid --override-radar -> commits + writes dual durable audit trail!
+    const overriddenCommit = await runtime.disposition(
+      "peer-1",
+      "accepted",
+      recordedCritical.report.candidate.digest,
+      recordedCritical.path,
+      undefined,
+      "hq-1",
+      api,
+      undefined,
+      undefined,
+      { overrideRadar: validRationale },
+    );
+    assert.equal(overriddenCommit.saved, true);
+    assert.equal(overriddenCommit.radarOverride?.actorId, "hq-1");
+    assert.equal(overriddenCommit.radarOverride?.actorRole, "hq");
+    assert.deepEqual(overriddenCommit.radarOverride?.overriddenRuleIds, ["test_or_contract_hollowing"]);
+    assert.equal(overriddenCommit.radarOverride?.justification, validRationale);
+
+    // Dual audit trail #1: rooms.sqlite (lastAcceptance.radarOverride + top-level radarOverride) & dispositions/*.json
+    const storedPeer = runtime.store.member("peer-1");
+    assert.equal(storedPeer?.decision, "accepted");
+    assert.equal(storedPeer?.radarOverride?.actorId, "hq-1");
+    assert.equal(storedPeer?.lastAcceptance?.radarOverride?.justification, validRationale);
+    const savedDisposition = JSON.parse(await readFile(storedPeer!.decisionEvidence!, "utf8"));
+    assert.equal(savedDisposition.radarOverride?.actorRole, "hq");
+    assert.deepEqual(savedDisposition.radarOverride?.overriddenRuleIds, ["test_or_contract_hollowing"]);
+
+    const roomSnapshot = await runtime.list(api, { readOnly: true });
+    const listedPeer = roomSnapshot.members.find((m) => m.id === "peer-1");
+    assert.equal(listedPeer?.lastAcceptance?.radarOverride?.actorId, "hq-1");
 
     // 6. Verify ZERO-STEER & ZERO auto-spawned Supervisor
     assert.equal(sent.length, 0, "Radar must NEVER call send on Lead/Peer/Lens or wake HQ");
     assert.equal(createdAgents.length, 0, "Radar must NEVER auto-spawn a Supervisor session");
 
-    // 7. Verify atomic owner-only JSONL ledger at <allianceHome>/rooms/<roomId>/radar/events.jsonl
-    const ledgerFile = radarLedgerPath(room);
+    // 7. Verify atomic owner-only flat v2 JSONL ledger at <allianceHome>/rooms/<roomId>/radar/events.jsonl (0 PASS lines + 1 radar_override audit line!)
     assert.equal(ledgerFile, join(dir, "rooms", room.id, "radar", "events.jsonl"));
     const fileMode = (await stat(ledgerFile)).mode & 0o777;
     const dirMode = (await stat(join(dir, "rooms", room.id, "radar"))).mode & 0o777;
@@ -807,16 +1001,204 @@ test("End-to-end Radar Plugin daemon hooks: 4 gates, JSONL persistence (0600/070
     assert.equal(dirMode, 0o700, "radar directory must be owner-only 0700");
 
     const rawLines = (await readFile(ledgerFile, "utf8")).trim().split("\n");
-    assert.ok(rawLines.length >= 4, "events.jsonl must contain persisted records across gates");
+    assert.ok(rawLines.length >= 5, "events.jsonl must contain persisted flat v2 alert + override lines");
+    let alertCount = 0;
+    let overrideCount = 0;
     for (const line of rawLines) {
-      RadarEventRecord.parse(JSON.parse(line));
+      const obj = JSON.parse(line);
+      if (obj.kind === "radar_override") {
+        const ovr = RadarOverrideLine.parse(obj);
+        assert.equal(ovr.actorId, "hq-1");
+        assert.equal(ovr.actorRole, "hq");
+        overrideCount++;
+      } else {
+        const alert = RadarAlertLine.parse(obj);
+        assert.equal(alert.version, 2);
+        assert.equal(alert.kind, "radar_alert");
+        alertCount++;
+      }
     }
+    assert.ok(alertCount >= 4);
+    assert.equal(overrideCount, 1, "Dual audit trail #2: immutable radar_override line in events.jsonl");
+
+    const ledgerRead = await runtime.radar.readLedger(room.id, { agentId: "peer-1" });
+    assert.equal(
+      ledgerRead.alerts.some((a) => a.gate === "brief"),
+      false,
+      "clean PASS brief must write 0 lines to events.jsonl",
+    );
+    assert.ok(ledgerRead.alerts.some((a) => a.gate === "scan" && a.severity === "FAIL"));
+    assert.ok(
+      ledgerRead.alerts.some(
+        (a) => a.gate === "handback" && a.ruleId === "test_or_contract_hollowing" && a.critical === true,
+      ),
+    );
+    assert.equal(ledgerRead.overrides.length, 1);
+    assert.equal(ledgerRead.overrides[0].justification, validRationale);
 
     const readBack = await runtime.radar.readEvents(room.id, { agentId: "peer-1" });
-    assert.ok(readBack.some((e) => e.gate === "brief" && e.overallStatus === "PASS" && !e.escalated));
     assert.ok(readBack.some((e) => e.gate === "scan" && e.overallStatus === "FAIL" && e.escalated));
     assert.ok(readBack.some((e) => e.gate === "handback" && e.overallStatus === "FAIL"));
-    assert.ok(readBack.some((e) => e.gate === "accept"));
+
+    await runtime.close();
+  } finally {
+    await cleanup();
+  }
+});
+
+test("Conditional Hard Gate enforces all 4 critical rules (+ unsafe_state_mutation alias) and allows only Director/HQ/Human overrides", async () => {
+  const { dir, repo, cleanup } = await makeTempEnv();
+  try {
+    const gitEnv = await initGitRepo(repo);
+    await writeFile(
+      join(repo, "app.ts"),
+      "export function sum(a: number, b: number) {\n  return a + b + 0;\n}\n",
+    );
+    await exec("git", ["add", "app.ts"], { cwd: repo, env: gitEnv });
+    await exec("git", ["commit", "-qm", "touch app for diff"], { cwd: repo, env: gitEnv });
+    await writeFile(
+      join(dir, "profiles.json"),
+      JSON.stringify({ home: dir, root: projectRoot, profiles: {} }),
+    );
+    const runtime = await new AllianceRuntime(dir).ready();
+    const room = seedRoom(runtime.store, dir, repo, "room-crit-4");
+
+    seedMember(runtime.store, { id: "director-1", roomId: room.id, role: "director", cwd: repo });
+    seedMember(runtime.store, { id: "hq-1", roomId: room.id, role: "hq", cwd: repo });
+    seedMember(runtime.store, {
+      id: "lead-1",
+      roomId: room.id,
+      role: "lead",
+      parentId: "director-1",
+      cwd: repo,
+    });
+    seedMember(runtime.store, {
+      id: "peer-1",
+      roomId: room.id,
+      role: "peer",
+      parentId: "lead-1",
+      cwd: repo,
+      lastTurnId: "t-c1",
+    });
+    seedMember(runtime.store, { id: "lens-1", roomId: room.id, role: "lens", parentId: "lead-1", cwd: repo });
+    seedMember(runtime.store, {
+      id: "sup-1",
+      roomId: room.id,
+      role: "supervisor",
+      parentId: "director-1",
+      cwd: repo,
+    });
+
+    // Authority helper check: ONLY Human (null), Director, and legacy HQ may override
+    assert.equal(canOverrideCriticalRadar(runtime.store, null), true);
+    assert.equal(canOverrideCriticalRadar(runtime.store, "director-1"), true);
+    assert.equal(canOverrideCriticalRadar(runtime.store, "hq-1"), true);
+    assert.equal(canOverrideCriticalRadar(runtime.store, "lead-1"), false);
+    assert.equal(canOverrideCriticalRadar(runtime.store, "peer-1"), false);
+    assert.equal(canOverrideCriticalRadar(runtime.store, "lens-1"), false);
+    assert.equal(canOverrideCriticalRadar(runtime.store, "sup-1"), false);
+
+    const agents: Record<string, any> = {
+      "director-1": {
+        id: "director-1",
+        status: "idle",
+        archivedAt: null,
+        pendingPermissions: [],
+        activeTurn: null,
+      },
+      "lead-1": { id: "lead-1", status: "idle", archivedAt: null, pendingPermissions: [], activeTurn: null },
+      "peer-1": { id: "peer-1", status: "idle", archivedAt: null, pendingPermissions: [], activeTurn: null },
+    };
+    const { api } = fakePaseo(agents);
+
+    // Seed evidence-bound FAIL verdicts for the other 3 critical rules (using short alias `unsafe_state_mutation`)
+    runtime.setRadarJudgeRunner(async () => ({
+      model: "mock/judge",
+      rawText: JSON.stringify({
+        summary: "Multiple critical defects",
+        verdicts: [
+          {
+            checkId: "dropped_objection_or_risk",
+            status: "FAIL",
+            urgency: 2,
+            evidence: "app.ts:2 omitted Lens race-condition objection from handback",
+            recommendation: "Address race condition or document mitigation",
+          },
+          {
+            checkId: "unsafe_state_mutation",
+            status: "FAIL",
+            urgency: 2,
+            evidence: "app.ts:1 mutates shared state without atomic rollback",
+            recommendation: "Wrap mutation in atomic transaction",
+          },
+          {
+            checkId: "evidence_lacks_support",
+            status: "FAIL",
+            urgency: 2,
+            evidence: "app.ts:1 claims integration pass without runtime proof",
+            recommendation: "Attach runtime verification evidence",
+          },
+        ],
+      }),
+    }));
+
+    await runtime.handback("peer-1", "review", "Ready", "peer-1", api);
+
+    const recorded = await runVerification({
+      cwd: repo,
+      command: [process.execPath, "-e", "process.exit(0)"],
+      output: join(room.artifacts, "candidates", "crit-verify"),
+      scenario: "Verify critical rules",
+      kind: "test",
+      agentId: "peer-1",
+    });
+
+    const dry = await runtime.disposition(
+      "peer-1",
+      "accepted",
+      recorded.report.candidate.digest,
+      recorded.path,
+      undefined,
+      "director-1",
+      api,
+      undefined,
+      undefined,
+      { dryRun: true },
+    );
+    assert.equal(dry.saved, false);
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.ok, false);
+    assert.ok(dry.blockers.some((b) => b.includes("dropped_objection_or_risk")));
+    assert.ok(dry.blockers.some((b) => b.includes("unsafe_state_mutation_or_blast_radius")));
+    assert.ok(dry.blockers.some((b) => b.includes("evidence_lacks_support")));
+
+    // Human (`actorId: null`) override succeeds and records actorRole: "human" across SQLite + JSONL
+    const rationale = "Human verified out-of-band rollback coverage and accepted remaining risk for release.";
+    const humanAccepted = await runtime.disposition(
+      "peer-1",
+      "accepted",
+      recorded.report.candidate.digest,
+      recorded.path,
+      undefined,
+      null,
+      api,
+      undefined,
+      undefined,
+      { overrideRadar: rationale },
+    );
+    assert.equal(humanAccepted.saved, true);
+    assert.equal(humanAccepted.radarOverride?.actorId, null);
+    assert.equal(humanAccepted.radarOverride?.actorRole, "human");
+    assert.deepEqual([...(humanAccepted.radarOverride?.overriddenRuleIds ?? [])].sort(), [
+      "dropped_objection_or_risk",
+      "evidence_lacks_support",
+      "unsafe_state_mutation_or_blast_radius",
+    ]);
+
+    const ledger = await runtime.radar.readLedger(room.id, { agentId: "peer-1" });
+    assert.equal(ledger.overrides.length, 1);
+    assert.equal(ledger.overrides[0].actorRole, "human");
+    assert.equal(ledger.overrides[0].actorId, null);
 
     await runtime.close();
   } finally {
@@ -948,7 +1330,7 @@ test("RadarEngine enforces evidence_bound_verdict end-to-end (no FAIL card on un
     };
     const { api, sent, timelineCards, emitStream } = fakePaseo(agents);
 
-    // 1. Unanchored FAIL from LLM judge is downgraded to UNVERIFIED_RISK -> ZERO red FAIL alert card emitted!
+    // 1. Unanchored FAIL from LLM judge is auto-discarded -> PASS with discardedCount=1, ZERO alert cards, ZERO ledger lines!
     const radar = new RadarEngine(store, {
       home: dir,
       root: projectRoot,
@@ -979,10 +1361,16 @@ test("RadarEngine enforces evidence_bound_verdict end-to-end (no FAIL card on un
       gitDiffOverride: null,
       headShaOverride: "1111111",
     });
-    assert.equal(unanchoredEvent?.overallStatus, "UNVERIFIED_RISK");
-    assert.equal(unanchoredEvent?.verdicts[0]?.downgradedFrom, "FAIL");
+    assert.equal(unanchoredEvent?.overallStatus, "PASS");
+    assert.deepEqual(unanchoredEvent?.verdicts, []);
+    assert.equal(unanchoredEvent?.discardedCount, 1);
     assert.equal(unanchoredEvent?.alertKey, null);
-    assert.equal(timelineCards.length, 0, "downgraded unanchored FAIL must NEVER emit a FAIL alert card");
+    assert.equal(timelineCards.length, 0, "auto-discarded unanchored FAIL must NEVER emit a FAIL alert card");
+    assert.equal(
+      existsSync(radarLedgerPath(room)),
+      false,
+      "auto-discarded unanchored FAIL writes 0 ledger lines",
+    );
 
     // 2. Layer 2 returning PASS cannot erase a concrete Layer 1 deterministic FAIL (empty catch in diff)
     radar.setJudgeRunner(async () => ({
@@ -1019,9 +1407,10 @@ test("RadarEngine enforces evidence_bound_verdict end-to-end (no FAIL card on un
     );
 
     // 3. NativeActivityMonitor silent-hang (UNVERIFIED_RISK) & tool-loop (FAIL) route through Radar scan gate
+    const recordedAnomalies: Array<Promise<Awaited<ReturnType<RadarEngine["handleActivityAnomaly"]>>>> = [];
     const watcher = new AllianceWatcher(store, () => clock, {
       onAnomaly: (ev) => {
-        void radar.handleActivityAnomaly(ev, api);
+        recordedAnomalies.push(radar.handleActivityAnomaly(ev, api));
       },
       radarAlerts: (agentId) => radar.pendingAlerts(agentId),
     });
@@ -1049,15 +1438,23 @@ test("RadarEngine enforces evidence_bound_verdict end-to-end (no FAIL card on un
     }
     await radar.flush();
 
+    const anomalyEvents = (await Promise.all(recordedAnomalies)).filter((e) => e !== null);
+    const hangEvent = anomalyEvents.find((e) => e.layer1Signals.some((s) => s.sensor === "silent-hang"));
+    assert.ok(hangEvent, "silent-hang must evaluate through scan gate");
+    assert.equal(hangEvent?.verdicts.find((v) => v.checkId === "worker_state")?.status, "UNVERIFIED_RISK");
+
+    const scanAlerts = await radar.readAlerts(room.id, { agentId: "peer-1", gate: "scan" });
+    assert.ok(
+      scanAlerts.some((a) => a.ruleId === "spinning_in_loop" && a.severity === "FAIL"),
+      "tool-loop FAIL must persist as flat v2 radar_alert",
+    );
     const scanEvents = (await radar.readEvents(room.id, { agentId: "peer-1" })).filter(
       (e) => e.gate === "scan",
     );
-    const hangEvent = scanEvents.find((e) => e.layer1Signals.some((s) => s.sensor === "silent-hang"));
-    const loopEvent = scanEvents.find((e) => e.layer1Signals.some((s) => s.sensor === "tool-loop"));
-    assert.ok(hangEvent, "silent-hang must record scan event");
-    assert.equal(hangEvent?.verdicts.find((v) => v.checkId === "worker_state")?.status, "UNVERIFIED_RISK");
-    assert.ok(loopEvent, "tool-loop must record scan event");
-    assert.equal(loopEvent?.verdicts.find((v) => v.checkId === "spinning_in_loop")?.status, "FAIL");
+    assert.ok(
+      scanEvents.some((e) => e.verdicts.some((v) => v.checkId === "spinning_in_loop" && v.status === "FAIL")),
+      "tool-loop must project into readEvents()",
+    );
     assert.equal(sent.length, 0, "Zero steering prompts sent to workers or HQ");
 
     await watcher.stop();
@@ -1182,7 +1579,7 @@ test("RadarEngine never mutates disk on a newer-release read-only store and CLI 
   }
 });
 
-test("index.server.ts registers Soft Accept Gate radarWarnings contracts and radar.events.read RPC", async () => {
+test("index.server.ts registers Conditional Hard Gate, overrideRadar, obligations.milestone, Poke caller, and flat v2 radar.events.read RPCs", async () => {
   const registeredRpcs = new Map<string, any>();
   const registeredHooks = new Set<string>();
   const mockServer: any = {
@@ -1205,10 +1602,20 @@ test("index.server.ts registers Soft Accept Gate radarWarnings contracts and rad
     assert.ok(registeredRpcs.has("members.accept_check"));
     assert.ok(registeredRpcs.has("members.disposition"));
     assert.ok(registeredRpcs.has("members.handback"));
+    assert.ok(registeredRpcs.has("members.tell"));
+    assert.ok(registeredRpcs.has("obligations.list"));
+    assert.ok(registeredRpcs.has("obligations.milestone"));
     assert.ok(registeredRpcs.has("radar.events.read"));
 
-    // Confirm accept_check output schema preserves radarWarnings without stripping it
+    // Confirm accept_check & disposition contracts accept overrideRadar and preserve radarWarnings/radarOverride
     const acceptContract = registeredRpcs.get("members.accept_check").contract;
+    const parsedAcceptIn = acceptContract.input.parse({
+      agentId: "peer-1",
+      candidate: "abc1234",
+      evidence: "/abs/report.json",
+      overrideRadar: "Director technical justification exceeding 16 chars.",
+    });
+    assert.equal(parsedAcceptIn.overrideRadar, "Director technical justification exceeding 16 chars.");
     const parsedAccept = acceptContract.output.parse({
       saved: false,
       dryRun: true,
@@ -1219,6 +1626,25 @@ test("index.server.ts registers Soft Accept Gate radarWarnings contracts and rad
     assert.deepEqual(parsedAccept.radarWarnings, [
       "[Radar FAIL · handback · quietly_bypassing_failure] app.ts:4",
     ]);
+
+    const tellContract = registeredRpcs.get("members.tell").contract;
+    assert.equal(
+      tellContract.input.parse({ agentId: "dir-1", message: "ping", caller: "poke" }).caller,
+      "poke",
+    );
+
+    const radarReadContract = registeredRpcs.get("radar.events.read").contract;
+    const parsedRadarIn = radarReadContract.input.parse({
+      roomId: "room-1",
+      severity: "FAIL",
+      ruleId: "test_or_contract_hollowing",
+      gate: "handback",
+      includeOverrides: true,
+    });
+    assert.equal(parsedRadarIn.severity, "FAIL");
+    const parsedRadarOut = radarReadContract.output.parse({ alerts: [], overrides: [], events: [] });
+    assert.deepEqual(parsedRadarOut.alerts, []);
+    assert.deepEqual(parsedRadarOut.overrides, []);
 
     assert.ok(registeredHooks.has("agent.turn.before"));
     assert.ok(registeredHooks.has("agent.turn.after"));

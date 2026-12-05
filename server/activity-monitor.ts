@@ -1,8 +1,7 @@
 import { isAbsolute, relative, resolve } from "node:path";
 import type { PaseoAgentTimelineEvent, PaseoAgentTimelineSubscription, PaseoApi } from "@getpaseo/client";
 import type { AgentTimelineItem, ToolCallTimelineItem } from "@getpaseo/protocol/agent-types";
-import { availableOwner } from "./authority";
-import { enqueueObserverAnomaly, enqueueOwnerNotice, selectObservers } from "./observer";
+import { enqueueObserverAnomaly } from "./observer";
 import type { MemberRecord, RoomStore } from "./store";
 
 export const SILENT_HANG_MS = 15 * 60_000;
@@ -516,23 +515,6 @@ export class NativeActivityMonitor {
       sameFailureStreak: tracked.sameFailureStreak,
       at,
     });
-
-    // If no healthy room Supervisor exists and this Peer has an accountable Lead, notify the Lead once (never HQ).
-    if (member.role === "peer" && selectObservers(this.store, member, at).length === 0) {
-      const ownerId = availableOwner(this.store, agentId, at);
-      const owner = ownerId ? this.store.member(ownerId) : null;
-      if (owner && owner.role === "lead") {
-        enqueueOwnerNotice(this.store, {
-          key: `owner-tool-loop:${agentId}:${tracked.turnId}`,
-          roomId: member.roomId,
-          ownerId: owner.id,
-          memberId: agentId,
-          kind: "tool_loop",
-          body: `[Alliance native monitor] ${detail} Inspect via \`get_agent_activity\` and redirect with \`alliance-work tell ${agentId} --interrupt ...\` only if stuck.`,
-          now: at,
-        });
-      }
-    }
   }
 
   private raiseScopeDrift(

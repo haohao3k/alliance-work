@@ -70,12 +70,18 @@ test("all 28 sanitized open-obligation receipts remain protected, including the 
     authority: "Human",
     nextAction: "Review receipt",
     closeWhen: "Reviewed",
+    scope: "p0" as const,
+    milestone: null,
+    priority: "p0" as const,
     conditions: [],
     inputHash: "synthetic",
     revision: 1,
     createdAt: 1,
     updatedAt: 1,
+    lastActivityAt: 1,
     state: "open" as const,
+    dormantAt: null,
+    dormantReason: null,
     observations: [
       {
         conditionId: "review",

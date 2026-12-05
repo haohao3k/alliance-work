@@ -94,6 +94,38 @@ export function authorizeDecision(store: RoomStore, id: string, actorId: string 
 }
 
 /**
+ * Whether `actorId` (`null` = Human) holds Director / legacy HQ / Human authority
+ * to override critical Radar Hard Blocks. Leads, Peers, Lenses, and Supervisors cannot.
+ */
+export function canOverrideCriticalRadar(store: RoomStore, actorId: string | null): boolean {
+  if (actorId === null) return true;
+  const actor = store.member(actorId);
+  return actor?.role === "director" || actor?.role === "hq";
+}
+
+/**
+ * Enforce Director/HQ/Human authority for `--override-radar`.
+ * Leads, Peers, Lenses, and Supervisors cannot silently bypass critical Radar policy.
+ */
+export function authorizeRadarOverride(
+  store: RoomStore,
+  id: string,
+  actorId: string | null,
+  ruleIds: readonly string[],
+): "human" | "director" | "hq" {
+  authorizeDecision(store, id, actorId);
+  if (actorId === null) return "human";
+  const actor = store.member(actorId);
+  if (!actor) throw new Error(`Unknown deciding actor: ${actorId}`);
+  if (canOverrideCriticalRadar(store, actorId)) {
+    return actor.role === "director" ? "director" : "hq";
+  }
+  throw new Error(
+    `Radar hard-block override requires Director (legacy HQ) or Human authority; ${actor.role} ${actorId} cannot bypass critical Radar rule(s) [${ruleIds.join(", ")}]. Fix the defect or escalate to Director/Human with --override-radar.`,
+  );
+}
+
+/**
  * Authorize `alliance-work handback`: the member itself, its responsible owner chain,
  * same-room HQ, or the Human (`actorId === null`) may record a handback phase.
  */

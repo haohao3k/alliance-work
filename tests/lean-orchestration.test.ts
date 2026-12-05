@@ -139,23 +139,31 @@ test("SLP 3-layer prompts fit budgets, persist anti-patterns & workflow-safety r
     read("room/skills/alliance-friction/SKILL.md"),
   ]);
 
-  for (const role of ["hq", "lead", "supervisor", "peer", "lens"] as const) {
+  for (const role of ["director", "hq", "lead", "supervisor", "peer", "lens"] as const) {
     const roleText = await read(`room/roles/${role}.md`);
     const prompt = assembleRolePrompt(role, { ownership, laws, operating, ownerDuties, roleText });
-    const withRouting = role === "hq" || role === "lead" ? `${prompt}\n${routing}` : prompt;
+    const withRouting =
+      role === "director" || role === "hq" || role === "lead" ? `${prompt}\n${routing}` : prompt;
     const words = countWords(withRouting);
     assert.ok(
       words <= ROLE_WORD_BUDGETS[role],
       `${role} prompt (${words} words) exceeds budget ${ROLE_WORD_BUDGETS[role]}`,
     );
 
-    if (role === "hq" || role === "lead" || role === "supervisor") {
+    if (role === "director" || role === "hq" || role === "lead" || role === "supervisor") {
       assert.match(prompt, /Planning & execution anti-patterns/);
       assert.match(prompt, /Never erect file fences/i);
       assert.match(prompt, /without authority quotes or model names/i);
       assert.match(prompt, /passing tests alone never prove user benefit/i);
     } else {
       assert.doesNotMatch(prompt, /Planning & execution anti-patterns/);
+      for (const ownerVerb of ["create_agent", "create_workspace", "members owner"]) {
+        assert.equal(
+          prompt.includes(ownerVerb),
+          false,
+          `${role} prompt must not carry owner verb ${ownerVerb}`,
+        );
+      }
     }
     if (role === "lens") {
       assert.doesNotMatch(prompt, /# Operating contract/);

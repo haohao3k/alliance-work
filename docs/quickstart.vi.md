@@ -76,17 +76,21 @@ Chi tiết vai trò và cổng tạo agent xem ở [Roles, SLP prompts and creat
   evidence/status`), mở/tái dùng **tối đa 1 Lead/repo** (hoặc Peer/Lens cho việc gọn), nghiệm thu
   sản phẩm, xử lý thẻ cảnh báo Radar `FAIL` và trả lời Human theo **Hợp đồng giao tiếp ≤ 10 dòng**
   (đẩy log/diff/hash vào `~/.alliance-work/reports/<report>.md`).
-- **Lead:** owner kỹ thuật **duy nhất của từng repo** (singleton theo repo). Chia lane theo
-  **domain và kết quả**, viết brief (`alliance-write-brief`), quản lý git worktree/Peer/Lens, tích
-  hợp và nghiệm thu kỹ thuật trước khi báo gọn lên Director.
-- **Peer (Worktree, không rào file):** thực thi một kết quả độc lập. **Tuyệt đối không rào file**
-  ("chỉ được sửa file X/Y" để né conflict): một Peer có thể dùng chung checkout với Lead, còn từ 2
-  writer song song trở lên bắt buộc tách Git worktree bằng `create_workspace`
-  (`isolation: "worktree"`, không chạy `git worktree add` tay). Không truyền `/tmp`, `/var/tmp` hay
-  `$ALLIANCE_SCRATCH` làm `cwd` khi tạo agent con (giữ `cwd` repo hoặc mở worktree qua
-  `create_workspace`; chỉ lưu file tạm vào `$ALLIANCE_SCRATCH`). Mỗi Peer được sửa đủ mọi tầng
-  domain cần (core, CLI, docs, test liên tầng) thay vì viết shim đối phó; **Lead chịu trách nhiệm
-  xử lý merge conflict lúc tích hợp**.
+- **Lead:** owner kỹ thuật **duy nhất của từng repo** (singleton theo repo). Viết brief
+  (`alliance-write-brief`) theo **Objective / Behavior Scope** — **CẤM** liệt kê
+  `"Files you own / Files you must not touch"` (File Path Scope). Brief chuẩn chỉ gồm 4 phần:
+  (1) **Bounded Outcome**, (2) **Invariants** (ràng buộc bắt buộc nguyên văn), (3) **Test Oracle
+  (Frozen Gate)** (lệnh/tiêu chí nghiệm thu cụ thể), (4) **Isolated Worktree**; quản lý Peer/Lens,
+  xử lý merge conflict lúc tích hợp và nghiệm thu kỹ thuật trước khi báo gọn lên Director.
+- **Peer (Worktree, không rào file):** thực thi một kết quả độc lập theo **Objective / Behavior
+  Scope**. **Tuyệt đối không rào file** (path-locking sẽ đẻ ra **Accommodation Layer Shims** —
+  wrapper/alias tạm — và **điểm mù liên tầng** như test kề cận không sửa, docs/CLI lệch pha, gãy
+  cross-layer): một Peer có thể dùng chung checkout với Lead, còn từ 2 writer song song trở lên bắt
+  buộc tách Git worktree bằng `create_workspace` (`isolation: "worktree"`, không chạy
+  `git worktree add` tay). Không truyền `/tmp`, `/var/tmp` hay `$ALLIANCE_SCRATCH` làm `cwd` khi tạo
+  agent con (giữ `cwd` repo hoặc mở worktree qua `create_workspace`; chỉ lưu file tạm vào
+  `$ALLIANCE_SCRATCH`). Mỗi Peer được tự do sửa mọi tầng cần thiết (core, CLI, docs, test liên tầng)
+  để ra giải pháp gốc sạch; **Lead chịu trách nhiệm xử lý merge conflict lúc tích hợp**.
 - **Lens:** phản biện độc lập với ngữ cảnh sạch (mặc định chỉ đọc, không nạp `operating-contract`,
   `owner-duties` hay `lessons.md`, không gắn Paseo MCP).
 - **Supervisor (Safe Workflow Maintainer chỉ đọc, gọi theo yêu cầu — 0% business logic sản phẩm):**
@@ -123,9 +127,14 @@ alliance-work handback [--agent ID] --phase active|review|blocked|waiting|archiv
 - **`handback`:** sau khi lưu artifact và chạy `verify`, member ghi
   `alliance-work handback --phase review --reason TEXT` (hoặc `--phase blocked` nếu kẹt quyết định/quyền
   bên ngoài) rồi kết thúc lượt — không cần gửi thêm prompt bàn giao riêng.
-- **Radar Plugin nhúng trực tiếp 24/7 (PA1 Stateless 1-Shot Judge & Conditional Hard Gate):**
-  - Chạy trực tiếp trong daemon plugin Paseo cho **100% room** mà không cần tự spawn Supervisor hay
-    dùng timer polling (chi tiết ở [Plugin Radar engine and Conditional Hard Gate](operations.md#plugin-radar-engine-and-conditional-hard-gate)).
+- **Radar Plugin nhúng trực tiếp 24/7 (Observer / Judge tại Review / Accept Gate & Conditional Hard Gate):**
+  - **Định vị chính xác:** Radar là **Observer / Judge đứng tại cổng Review / Accept Gate** (trạm
+    soát vé) — **KHÔNG phải bức tường ràng buộc dựng trước mặt worker**. Worker tự do xây giải pháp
+    gốc sạch xuyên tầng trong git worktree cô lập; Radar chạy trực tiếp trong daemon plugin Paseo
+    cho **100% room** (không tự spawn Supervisor, 0 timer polling) để bắt architectural slop,
+    accommodation shims, silent fallback và test/contract hollowing (`signal_only_escalation`, tuyệt
+    đối không bơm prompt vào worker/Lead; chi tiết ở
+    [Plugin Radar engine and Conditional Hard Gate](operations.md#plugin-radar-engine-and-conditional-hard-gate)).
   - **Tầng 1 (0 token):** cảm biến tất định gắn vào `NativeActivityMonitor` (`timeline.subscribe`) và
     **4 hook native**: (1) **`brief`** (`agent.turn.before` lượt 1 → 5 check `room-radar:brief`),
     (2) **`scan`** (bất thường `silent-hang`, `tool-loop`, `scope-drift` hoặc mốc `drift_check` → 9

@@ -10,7 +10,7 @@ Friction is cost the work did not need: a breach of rules, silent workaround bli
 | Signal | Primary-record check |
 |---|---|
 | Delegation / collision | Unchanged outcome, binding Human constraints preserved verbatim, one write owner per checkout (isolated git worktrees may legitimately edit overlapping files), acceptance owner and evidence named, peer count within Human budget. |
-| File-fence blind spots | Brief restricted files instead of domain, causing shims/wrappers, skipped cross-layer tests, outdated CLI/docs, or unfixed adjacent bugs despite isolated worktrees. |
+| File-fence blind spots | Brief listed `"Files you own / Files you must not touch"` (File Path Scope instead of Objective / Behavior Scope), spawning Accommodation Layer Shims (wrappers/aliases) and blind spots (unfixed adjacent tests, outdated CLI/docs, cross-layer breakage) despite isolated worktrees. |
 | Handback / acceptance | Claim names candidate SHA, environment, time, and limits; owner inspected primary artifacts (no telephone game); proof matches contract (no mock-only pass); user benefit measured separately when promised. |
 | Rework / thrash loop | Same finding/error >=2-3 times; retry with no changed condition or hypothesis; local phrasing/regex whack-a-mole instead of root-mechanism fix; threshold, scope, model, or budget lowered to manufacture progress. |
 | Stall / compaction | Work open with nobody running, or owner compacted >=2 times and drifting from its requirement table: first rule out a legitimate wait, quota reset, or running job, then name who owes the next action or recommend a fresh-session reseat. |

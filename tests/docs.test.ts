@@ -125,6 +125,26 @@ test("user docs and verification map document Director/Lead hierarchy, reports p
       `${name} must document Radar Conditional Hard Gate`,
     );
     assert.match(content, /--override-radar/, `${name} must document --override-radar`);
+    assert.match(
+      content,
+      /Objective\s*\/\s*Behavior Scope/i,
+      `${name} must document Objective / Behavior Scope dispatch contract`,
+    );
+    assert.match(
+      content,
+      /Files you own.*must not touch/i,
+      `${name} must document prohibition on file-fencing path lists`,
+    );
+    assert.match(
+      content,
+      /Review\s*\/\s*Accept Gate/i,
+      `${name} must document Radar at the Review / Accept Gate`,
+    );
+    assert.match(
+      content,
+      /Observer\s*\/\s*Judge/i,
+      `${name} must document Radar as Observer / Judge (not an upfront constraint wall)`,
+    );
   }
   assert.match(ops, /^### Plugin Radar engine and Conditional Hard Gate$/m);
   assert.match(ops, /^### Human Communication Contract and report directory$/m);

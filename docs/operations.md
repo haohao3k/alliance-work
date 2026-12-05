@@ -433,10 +433,15 @@ alliance-work handback [--agent ID] --phase active|review|blocked|waiting|archiv
 
 ### Plugin Radar engine and Conditional Hard Gate
 
-Continuous 24/7 monitoring runs inside the Alliance Work Paseo plugin daemon (`index.server.ts`,
-`server/radar-engine.ts`, `server/radar-rules.ts`, `server/radar-judge.ts`) for 100% of rooms using
-**PA1 (stateless 1-shot daemon judge)**—with **zero timer polling**, **zero auto-spawned
-Supervisor**, and **zero prompt/turn injection** into `director`, `lead`, `peer` or `lens`:
+**Radar positioning:** Radar is a read-only **Observer / Judge at the Review / Accept Gate**
+(tollbooth)—**NOT an upfront constraint wall erected in front of workers**. Workers operate freely
+inside their isolated git worktree to build the clean, root-owner solution across layers (core, CLI,
+docs, cross-layer tests); Radar stands at the Review / Accept Gate (paired with passive `brief` and
+`scan` observation) inside the Alliance Work Paseo plugin daemon (`index.server.ts`,
+`server/radar-engine.ts`, `server/radar-rules.ts`, `server/radar-judge.ts`) using **PA1 (stateless
+1-shot daemon judge)** to catch architectural slop, accommodation shims, silent fallbacks, and
+test/contract hollowing—with **zero timer polling**, **zero auto-spawned Supervisor**, and **zero
+prompt/turn injection** into `director`, `lead`, `peer` or `lens`:
 
 - **Layer 1 (0-token deterministic sensors):** hooks into `NativeActivityMonitor` plus 4 native
   plugin lifecycle boundaries to catch mechanical signals (`tool-loop`, `silent-hang`,
@@ -740,9 +745,19 @@ reporting rules for every reply from Director/HQ to the Human:
 
 ### Worktrees, not file fences, and creation gates
 
-Peer lanes are split by **domain and outcome**, never by file fences ("only touch files X/Y"). Each
-Peer touches every layer its domain requires (core, CLI, docs, cross-layer tests), and Lead resolves
-merge conflicts at integration.
+**Anti-File-Fence Dispatch Contract:** Leads and Directors are **FORBIDDEN** from listing
+`"Files you own / Files you must not touch"` (or any File Path Scope / path-locking list) when
+dispatching Peers. Path-locking spawns **Accommodation Layer Shims** (temporary wrappers/aliases)
+and creates **blind spots** (unfixed adjacent tests, stale docs/CLI, cross-layer breakage).
+
+Standardized Peer briefs (`alliance-write-brief`) MUST use **Objective / Behavior Scope**—never
+File Path Scope—dispatching ONLY:
+
+1. **Bounded Outcome**
+2. **Invariants** (verbatim mandatory constraints & contracts)
+3. **Test Oracle (Frozen Gate)** (exact falsifiable acceptance commands/criteria)
+4. **Isolated Worktree** (Peer has full freedom to edit every layer required—core, CLI, docs,
+   cross-layer tests; **Lead owns resolving merge conflicts at integration**).
 
 `server/role-gate.ts` enforces hierarchy, singleton and creation invariants on `agent.open.before`
 (`reason === "create"`):

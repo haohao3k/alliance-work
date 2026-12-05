@@ -278,3 +278,81 @@ test("Director and legacy HQ prompts enforce Human Communication Contract, singl
   assert.equal(orchestrate?.effortFloor, "high");
   assert.ok(routingJson.tiers.some((t) => t.id === "radar"));
 });
+
+test("Anti-File-Fence Dispatch Contract and Review/Accept Gate Radar positioning hold consistently across skills, policies, and roles", async () => {
+  const read = (rel: string) => readFile(join(projectRoot, rel), "utf8");
+  const [brief, roomRadar, decisionRadar, duties, operating, lead, peer, director, hq, lens, supervisor] =
+    await Promise.all([
+      read("room/skills/alliance-write-brief/SKILL.md"),
+      read("room/skills/alliance-room-radar/SKILL.md"),
+      read("room/skills/alliance-decision-radar/SKILL.md"),
+      read("room/policies/owner-duties.md"),
+      read("room/policies/operating-contract.md"),
+      read("room/roles/lead.md"),
+      read("room/roles/peer.md"),
+      read("room/roles/director.md"),
+      read("room/roles/hq.md"),
+      read("room/roles/lens.md"),
+      read("room/roles/supervisor.md"),
+    ]);
+
+  // 1. Anti-File-Fence Dispatch Contract: forbid "Files you own / must not touch", standardize 4-part Objective/Behavior Scope, warn on shims & blind spots.
+  for (const [label, text] of [
+    ["alliance-write-brief/SKILL.md", brief],
+    ["lead.md", lead],
+    ["owner-duties.md", duties],
+  ] as const) {
+    assert.match(
+      text,
+      /Files you own[\s\S]*must not touch/i,
+      `${label} must explicitly forbid path-locking lists`,
+    );
+    assert.match(
+      text,
+      /Objective\s*\/\s*Behavior Scope/i,
+      `${label} must mandate Objective / Behavior Scope`,
+    );
+    assert.match(text, /Bounded Outcome/i, `${label} must include Bounded Outcome`);
+    assert.match(text, /Invariants/i, `${label} must include Invariants`);
+    assert.match(text, /Test Oracle \(Frozen Gate\)/i, `${label} must include Test Oracle (Frozen Gate)`);
+    assert.match(text, /Isolated Worktree/i, `${label} must include Isolated Worktree`);
+    assert.match(text, /Accommodation Layer Shims/i, `${label} must warn about Accommodation Layer Shims`);
+    assert.match(text, /blind spots/i, `${label} must warn about cross-layer blind spots`);
+  }
+  for (const [label, text] of [
+    ["director.md", director],
+    ["hq.md", hq],
+  ] as const) {
+    assert.match(
+      text,
+      /Objective\s*\/\s*Behavior Scope/i,
+      `${label} must align with Objective / Behavior Scope`,
+    );
+    assert.match(text, /Files you own.*must not touch/i, `${label} must forbid file-fence path lists`);
+  }
+  assert.match(peer, /Objective\s*\/\s*Behavior Scope/i);
+  assert.match(peer, /Accommodation Layer Shims/i);
+  assert.match(peer, /blind spots/i);
+
+  // 2. Exact Radar Positioning: Observer/Judge at Review/Accept Gate — NOT an upfront constraint wall erected in front of workers.
+  for (const [label, text] of [
+    ["alliance-room-radar/SKILL.md", roomRadar],
+    ["alliance-decision-radar/SKILL.md", decisionRadar],
+    ["owner-duties.md", duties],
+    ["operating-contract.md", operating],
+    ["director.md", director],
+    ["hq.md", hq],
+    ["lead.md", lead],
+    ["peer.md", peer],
+    ["lens.md", lens],
+    ["supervisor.md", supervisor],
+  ] as const) {
+    assert.match(text, /Observer\s*\/\s*Judge/i, `${label} must position Radar as Observer / Judge`);
+    assert.match(text, /Review\s*\/\s*Accept Gate/i, `${label} must place Radar at Review / Accept Gate`);
+    assert.match(
+      text,
+      /not an upfront.*wall|not a worker wall/i,
+      `${label} must reject upfront constraint wall framing`,
+    );
+  }
+});

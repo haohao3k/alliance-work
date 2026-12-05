@@ -33,7 +33,7 @@ export const bundledSkills = [
     roles: ["director", "hq", "supervisor", "lead"],
     source: "Alliance",
     description:
-      "Evaluate multi-agent room briefs, live scans, and handbacks against the 20-check Room-Radar rubric (15 original + 5 extensions) and 2 evidence-bound, signal-only operating invariants.",
+      "Read-only Observer/Judge rubric at the Review/Accept Gate (plus passive brief/scan observation)—never an upfront worker constraint wall—covering the 20-check Room-Radar rubric (15+5) and 2 evidence-bound, signal-only invariants.",
   },
   {
     name: "alliance-test-audit",
@@ -47,6 +47,6 @@ export const bundledSkills = [
     roles: ["director", "hq", "lead"],
     source: "Alliance",
     description:
-      "Use when delegating a workstream or subtask, when its direction changes, or when a decision must go to the Human. Writes the contract and ownership brief and leaves implementation choices to the recipient.",
+      "Use when delegating a workstream or subtask, when its direction changes, or when a decision must go to the Human. Writes an Objective/Behavior Scope brief (never file fences) and leaves implementation choices to the recipient.",
   },
 ];

@@ -159,15 +159,23 @@ candidate-bound acceptance with no extra coordination MCP server or second messa
   [owner duties](room/policies/owner-duties.md) load only for `director`, `hq`, `lead` and
   `supervisor` and never leak into `peer` or `lens`. See
   [Roles, SLP prompts and creation gates](docs/operations.md#roles-slp-prompts-and-creation-gates).
-- **Worktrees, not file fences:** split Peer lanes by domain and outcome—never by file restrictions.
-  One Peer may share Lead's checkout; give concurrent writable Peers isolated git worktrees via
-  Paseo `create_workspace` (`isolation: "worktree"`), let each Peer touch every layer its domain
-  needs, and let Lead resolve merge conflicts at integration. Creation gates block two concurrent
-  writable `lead`/`peer` sessions in the same checkout.
-- **Embedded 24/7 Radar Plugin & Conditional Hard Gate:** continuous room monitoring runs inside the
-  Paseo plugin daemon via **PA1 (stateless 1-shot judge)** across 4 native hooks (`brief`, `scan`,
-  `handback` + `diff`, and `accept`) with **0 timer polling**, **zero auto-spawned Supervisor** and
-  **zero prompt injection**:
+- **Worktrees, never file fences (Anti-File-Fence Dispatch Contract):** Leads and Directors are
+  **forbidden** from listing `"Files you own / Files you must not touch"` (File Path Scope), which
+  spawns **Accommodation Layer Shims** (temporary wrappers/aliases) and cross-layer **blind spots**
+  (unfixed adjacent tests, stale docs/CLI). Dispatch **Objective / Behavior Scope** ONLY via
+  `alliance-write-brief` (**Bounded Outcome**, **Invariants**, **Test Oracle (Frozen Gate)**,
+  **Isolated Worktree**): give concurrent writable Peers isolated git worktrees via Paseo
+  `create_workspace` (`isolation: "worktree"`), let each Peer edit every required layer, and let
+  Lead resolve merge conflicts at integration. Creation gates block two concurrent writable
+  `lead`/`peer` sessions in the same checkout. See
+  [Worktrees, not file fences, and creation gates](docs/operations.md#worktrees-not-file-fences-and-creation-gates).
+- **Embedded 24/7 Radar Plugin & Conditional Hard Gate:** Radar is a read-only **Observer / Judge
+  at the Review / Accept Gate** (tollbooth)—**NOT an upfront constraint wall** erected in front of
+  workers. Workers operate freely inside isolated git worktrees to build the clean, root-owner
+  solution across layers while Radar runs in the Paseo plugin daemon via **PA1 (stateless 1-shot
+  judge)** across 4 native hooks (`brief`, `scan`, `handback` + `diff`, and `accept`) to catch
+  architectural slop, accommodation shims, silent fallbacks, and test/contract hollowing with
+  **0 timer polling**, **zero auto-spawned Supervisor** and **zero prompt injection**:
   - **Layer 1 (0-token sensors)** catches mechanical signals (`tool-loop`, `silent-hang`,
     `scope-drift`, unanchored brief stubs, skipped tests/empty catches, ownership contention, secret
     hints); **Layer 2 (stateless 1-shot judge)** evaluates **Room-Radar (15+5 = 20 checks)** and

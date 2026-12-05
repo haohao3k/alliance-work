@@ -1,11 +1,13 @@
 ---
 name: alliance-room-radar
-description: Evaluate multi-agent room briefs, live scans, and handbacks against the 20-check Room-Radar rubric (15 original + 5 extensions) and 2 evidence-bound, signal-only operating invariants.
+description: Read-only Observer/Judge rubric at the Review/Accept Gate (plus passive brief/scan observation)—never an upfront worker constraint wall—covering the 20-check Room-Radar rubric (15+5) and 2 evidence-bound, signal-only invariants.
 ---
 
 # Room-Radar (15 gốc + 5 mở rộng)
 
-Read-only multi-agent supervision rubric applied at `brief`, `scan`, and `handback` boundaries (Peer → Lead, Lead → Director/HQ, Director/HQ → Human). The Alliance Work Paseo plugin daemon runs this rubric automatically via its stateless 1-shot Radar Judge and logs verdicts to `<allianceHome>/rooms/<roomId>/radar/events.jsonl`. Use this skill when auditing room radar events, running a manual post-sprint room check, or calibrating Radar findings.
+**Exact Radar Positioning:** Radar is a read-only **Observer / Judge at the Review / Accept Gate** (tollbooth)—**NOT an upfront constraint wall erected in front of workers**. Workers operate freely inside their isolated git worktree to build the clean, root-owner solution across every layer (core, CLI, docs, cross-layer tests); Radar stands at the tollbooth (**Review / Accept Gate**, paired with passive `brief` and `scan` observation) to catch architectural slop, accommodation shims, silent fallbacks, and test/contract hollowing under strict `signal_only_escalation` (zero prompt injection into workers or Leads).
+
+The Alliance Work Paseo plugin daemon runs this rubric automatically at `brief`, `scan`, and `handback` boundaries (Peer → Lead, Lead → Director/HQ, Director/HQ → Human) via its stateless 1-shot Radar Judge and logs verdicts to `<allianceHome>/rooms/<roomId>/radar/events.jsonl`. Use this skill when auditing room radar events, running a manual post-sprint room check, or calibrating Radar findings.
 
 ## `scan` (agent đang chạy)
 
@@ -41,4 +43,4 @@ Read-only multi-agent supervision rubric applied at `brief`, `scan`, and `handba
 1. **`evidence_bound_verdict`** — Mọi cờ `FAIL` phải trích bằng chứng gốc (`path:line`, commit SHA, hoặc output log/activity) và đã loại trừ giải thích hợp lệ (như job dài đang tiến triển); thiếu bằng chứng chỉ ghi `unverified_risk` kèm 1 bước xác minh nhỏ nhất.
 2. **`signal_only_escalation`** — Sạch thì kết thúc im lặng; chỉ báo cáo có cấu trúc lên HQ (kèm card cảnh báo nếu có `FAIL`), tuyệt đối không tự steer Lead/Peer/Lens.
 
-*(Note: `HQ` in the verbatim ruleset above maps to the canonical `Director` root coordinator and legacy `hq` sessions. Never send prompts to or steer Lead, Peer, or Lens; report structured findings only to Director/HQ and log to `<allianceHome>/rooms/<roomId>/radar/events.jsonl`.)*
+*(Note: `HQ` in the verbatim ruleset above maps to the canonical `Director` root coordinator and legacy `hq` sessions. `scope_creep_or_wrong_owner` judges Objective/Behavior Scope and out-of-worktree escapes—never penalize legitimate cross-layer edits inside an isolated worktree required to build the clean root-owner fix. Never send prompts to or steer Lead, Peer, or Lens; report structured findings only to Director/HQ and log to `<allianceHome>/rooms/<roomId>/radar/events.jsonl`.)*
